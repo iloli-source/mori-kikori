@@ -30,11 +30,22 @@ if ! exec 9>>"$LOCK_FILE"; then
   echo "$(date '+%F %T') cannot open lock file $LOCK_FILE" >> "$LOG_FILE"
   exit 1
 fi
+# Python を起動できない時は、ロックの問題に見えない文言で記録する
+# （Homebrew が Python の旧マイナー版を消して .venv のリンクが切れた、等）
+python_broken() {
+  echo "$(date '+%F %T') Python を起動できません ($PYTHON_BIN, $1) — .venv が壊れています。README のトラブルシューティングの手順で作り直してください" >> "$LOG_FILE"
+  exit 1
+}
+if [ ! -x "$PYTHON_BIN" ]; then
+  python_broken "実行ファイルがありません"
+fi
 "$PYTHON_BIN" "$SCRIPT_DIR/runlock.py" 9
 LOCK_RC=$?
 if [ "$LOCK_RC" -eq "$SKIP_EXIT" ]; then
   echo "$(date '+%F %T') another run in progress, skip" >> "$LOG_FILE"
   exit $SKIP_EXIT
+elif [ "$LOCK_RC" -eq 126 ] || [ "$LOCK_RC" -eq 127 ]; then
+  python_broken "rc=$LOCK_RC"
 elif [ "$LOCK_RC" -ne 0 ]; then
   echo "$(date '+%F %T') cannot take run lock (rc=$LOCK_RC)" >> "$LOG_FILE"
   exit 1
