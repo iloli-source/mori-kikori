@@ -195,7 +195,11 @@ tail -3 logs/mori-cron.log         # 「END (exit=0)」で終わっていれば�
 | `logs/mori-catchup.log` | launchd キャッチアップの判定ログ。成功済みの日も毎時 `already succeeded today — skip` が1行残るので、**この行が毎時増えていれば launchd は生きている** |
 | `logs/mori-launchd.log` | launchd が捕まえた標準出力/エラー（通常は空。ここに Python の traceback が出ていたら環境異常） |
 
-認証失効すると `logs/mori-cron.log` に「認証が失効しています」が記録され続け（終了コードは `77`）、launchd 運用の macOS では**デスクトップ通知**でも知らせる。通知した文面は `logs/mori-catchup.log` に `notify:` の行としても残る。数日 `data/` が増えていないと気づいたら、まず上の表の順にログを見る。
+認証失効すると `logs/mori-cron.log` に「認証が失効しています」が記録され続け（終了コードは `77`）、launchd 運用の macOS では**デスクトップ通知**でも知らせる。通知した文面は `logs/mori-catchup.log` に `notify:` の行としても残る。
+
+通知は**同じ日・同じ原因につき1回**だけ出る（原因: 認証失効 / Python を起動できない / 3回連続の失敗）。
+原因が変わった時と、翌日になっても直っていない時は改めて出る。通知済みの状態から取得が成功すると
+「復旧しました」が1回出る。数日 `data/` が増えていないと気づいたら、まず上の表の順にログを見る。
 
 ## トラブルシューティング
 

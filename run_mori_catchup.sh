@@ -13,6 +13,7 @@
 # - exit 77 は「認証が失効」。失敗として数え、連続回数を待たずに通知する。
 # - exit 75 は「別プロセスが実行中で何もしなかった」。成功でも失敗でもないので
 #   スタンプも失敗カウントも触らず、次の発火に任せる（formal/CatchupStamp.tla）。
+# - 通知は「同じ日・同じ原因」につき1回（logs/.last-notified）。通知済みから成功したら復旧を1回知らせる。
 # - 取りこぼし日の回収は run_mori_daily.sh のバックフィルモード(--refetch-recent 8)が担う。
 # - 多重起動防止は flock(2)（runlock.py）。本処理のロックは run_mori_daily.sh が取る。
 
@@ -24,6 +25,8 @@ LOG_DIR="$SCRIPT_DIR/logs"
 LOG_FILE="$LOG_DIR/mori-catchup.log"
 STAMP_FILE="$LOG_DIR/.last-success-date"
 FAIL_COUNT_FILE="$LOG_DIR/.consecutive-failures"
+# 最後に通知した「日付 原因」。同じ日・同じ原因の通知を繰り返さないために使う
+NOTIFIED_FILE="$LOG_DIR/.last-notified"
 NOTIFY_AFTER_FAILURES=3
 PYTHON_BIN="$SCRIPT_DIR/.venv/bin/python3"
 # daily.sh が「別プロセス実行中で何もしなかった」ことを示す終了コード（daily.sh の SKIP_EXIT と一致させる）
@@ -50,6 +53,19 @@ notify() {
   osascript -e "display notification \"$1\" with title \"mori-kikori\"" 2>/dev/null || true
 }
 
+# 同じ日・同じ原因の通知は1回だけ出す（launchd は毎時発火するので、そのままだと直るまで毎時鳴る。
+# 鳴り続ける通知は無視されるようになり、別の原因の通知まで埋もれる）。
+# 原因が変わった時と、日付が変わってまだ直っていない時は改めて出す。
+# $1 = 原因の名前（空白を含めない）, $2 = 通知文
+notify_once() {
+  if [ "$(cat "$NOTIFIED_FILE" 2>/dev/null)" = "$TODAY $1" ]; then
+    log "notify suppressed (already notified today: $1)"
+    return 0
+  fi
+  echo "$TODAY $1" > "$NOTIFIED_FILE"
+  notify "$2"
+}
+
 # 連続失敗カウンタを1つ進める（FAILS に現在の連続回数を残す）
 count_failure() {
   FAILS=$(( $(cat "$FAIL_COUNT_FILE" 2>/dev/null || echo 0) + 1 ))
@@ -61,7 +77,7 @@ count_failure() {
 fail_python_broken() {
   count_failure
   log "=== Python を起動できません ($PYTHON_BIN, $1, consecutive=$FAILS) — .venv が壊れています。README のトラブルシューティングの手順で作り直してください ==="
-  notify "Python を起動できません（.venv が壊れています）。README の手順で .venv を作り直してください。"
+  notify_once python-broken "Python を起動できません（.venv が壊れています）。README の手順で .venv を作り直してください。"
   exit 1
 }
 
@@ -99,7 +115,7 @@ elif [ "$LOCK_RC" -ne 0 ]; then
   count_failure
   log "=== cannot take catchup lock (rc=$LOCK_RC, consecutive=$FAILS) ==="
   if [ "$FAILS" -ge "$NOTIFY_AFTER_FAILURES" ]; then
-    notify "mori の取得が ${FAILS} 回連続で失敗しています。logs/mori-catchup.log を確認してください。"
+    notify_once lock-failed "mori の取得が ${FAILS} 回連続で失敗しています。logs/mori-catchup.log を確認してください。"
   fi
   exit 1
 fi
@@ -125,6 +141,11 @@ if [ "$EXIT_CODE" -eq 0 ]; then
   echo "$TODAY" > "$STAMP_FILE"
   rm -f "$FAIL_COUNT_FILE"
   log "=== catchup success — stamped $TODAY ==="
+  # 失敗を通知済みだった場合だけ、直ったことを1回知らせる（通知に至らなかった失敗からは静かに戻る）
+  if [ -f "$NOTIFIED_FILE" ]; then
+    rm -f "$NOTIFIED_FILE"
+    notify "mori の取得が復旧しました。"
+  fi
 else
   count_failure
   log "=== catchup failed (exit=$EXIT_CODE, consecutive=$FAILS) — will retry on next launchd fire ==="
@@ -133,9 +154,9 @@ else
   # それ以外の原因（API変更・ネットワーク等）も、連続 N 回失敗したら通知して
   # サイレント停止を防ぐ。
   if [ "$EXIT_CODE" -eq "$AUTH_EXIT" ]; then
-    notify "mori の認証が失効しています。リポジトリ直下で .venv/bin/python mori_fetch.py --login を実行してください。"
+    notify_once auth-expired "mori の認証が失効しています。リポジトリ直下で .venv/bin/python mori_fetch.py --login を実行してください。"
   elif [ "$FAILS" -ge "$NOTIFY_AFTER_FAILURES" ]; then
-    notify "mori の取得が ${FAILS} 回連続で失敗しています。logs/mori-cron.log を確認してください。"
+    notify_once repeated-failure "mori の取得が ${FAILS} 回連続で失敗しています。logs/mori-cron.log を確認してください。"
   fi
 fi
 
