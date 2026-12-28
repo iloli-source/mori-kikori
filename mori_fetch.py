@@ -785,14 +785,14 @@ def default_backfill_start(data_dir: str, today: date, refetch_days: int) -> dat
     return min(default_start, max(missing[0] - timedelta(days=refetch_days), oldest_allowed))
 
 
-def carried_over_retries(ledger: RetryLedger, today: date, start: date) -> list[date]:
-    """前の実行で失敗し、今回の範囲（start 以降）からは外れている日（遡る上限より前の日は除く）。
+def carried_over_retries(ledger: RetryLedger, today: date, end: date) -> list[date]:
+    """前の実行で失敗したまま残っている日（遡る上限より前の日と、end より後の日は除く）。
 
-    範囲内の日は plan_backfill が拾う。ここで拾うのは、長く止まっていた後の回収の途中で
-    取り直しに失敗した古い日（ファイルはあるので「未取得」としては数えられない）。
+    多くは plan_backfill も拾う（未取得・直近・確定前の日）。ここでしか拾えないのは、
+    ファイルはあるのに取り直しに失敗した日（長く止まっていた後の回収の途中など）。
     """
     oldest = today - timedelta(days=MAX_CATCHUP_DAYS)
-    return [d for d in ledger.days() if oldest <= d < start]
+    return [d for d in ledger.days() if oldest <= d <= end]
 
 
 def plan_backfill(data_dir: str, start: date, end: date, refetch_days: int) -> tuple[list[date], list[date]]:
@@ -1128,9 +1128,9 @@ def _run(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     missing, refetch = plan_backfill(DATA_DIR, start, end, args.refetch_recent)
-    # 前の実行で取り直しに失敗した古い日（範囲の外）も、範囲指定なしの実行では取りに行く
-    carried = carried_over_retries(ledger, today, start) if is_default_range else []
-    refetch = sorted(set(refetch) | set(carried))
+    # 前の実行で失敗したまま残っている日も、範囲指定なしの実行では取りに行く
+    carried = carried_over_retries(ledger, today, end) if is_default_range else []
+    refetch = sorted((set(refetch) | set(carried)) - set(missing))
     targets = sorted(set(missing) | set(refetch))
     if not targets:
         print(f"{start} から {end} までの全日付が処理済みです（空マーク含む）。")

@@ -55,6 +55,23 @@ class TestLedger:
 
         assert RetryLedger(str(tmp_path / "data")).days() == [OLD_DAY]
 
+    def test_record_that_could_not_be_read_is_not_overwritten(self, tmp_path, monkeypatch, capsys):
+        # 一時的に読めなかっただけの記録を、その回の1日だけの内容で置き換えない
+        RetryLedger(str(tmp_path)).record_failure(OLD_DAY)
+        real_open = open
+
+        def unreadable(path, *a, **kw):
+            if str(path).endswith(".retry-dates"):
+                raise PermissionError("denied")
+            return real_open(path, *a, **kw)
+
+        monkeypatch.setattr("builtins.open", unreadable)
+        RetryLedger(str(tmp_path)).record_failure(OLD_DAY - timedelta(days=1))
+        monkeypatch.undo()
+
+        assert "読めません" in capsys.readouterr().err
+        assert RetryLedger(str(tmp_path)).days() == [OLD_DAY]
+
     def test_save_failure_is_a_warning_not_an_exception(self, tmp_path, capsys):
         # 記録は補助。書けなくても取得そのものの結果（終了コード）を変えない
         (tmp_path / ".retry-dates.tmp").mkdir()  # 一時ファイルを作れない状態
@@ -127,6 +144,18 @@ class TestBackfillUsesLedger:
         assert code2 == 0 and OLD_DAY in fetched2
         # 取れた後は、もう取りに行かない
         assert OLD_DAY not in fetched3
+
+    def test_recorded_day_inside_the_range_is_retried_even_if_its_file_looks_settled(self, tmp_path, run):
+        # 保存まで済んだ後に失敗扱いになった日など。範囲の外へ出るまで待たせない
+        for n in range(1, 31):
+            _write(tmp_path, TODAY - timedelta(days=n), fetched_on=TODAY - timedelta(days=n) + timedelta(days=9), content="確定")
+        inside = TODAY - timedelta(days=15)
+        RetryLedger(str(tmp_path)).record_failure(inside)
+
+        _, fetched = run([])
+
+        assert inside in fetched
+        assert RetryLedger(str(tmp_path)).days() == []
 
     def test_explicit_range_does_not_pull_in_carried_over_days(self, tmp_path, run):
         self._outage(tmp_path)
