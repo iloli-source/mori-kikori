@@ -27,6 +27,8 @@ mcp SDK はトークン有効期限をプロセス内にしか保持せず、再
 
 import argparse
 import asyncio
+import dataclasses
+import enum
 import glob
 import http.server
 import json
@@ -528,8 +530,51 @@ def _mark_verified(path: str) -> None:
     os.utime(path, None)
 
 
-async def download_single_date(target_day: date, data_dir: str) -> int:
+class Outcome(enum.Enum):
+    """取得に成功した日の結果。"""
+
+    SAVED = "saved"  # 新しい内容を保存した
+    EMPTY = "empty"  # 録音なし（空マークを書いた）
+    KEPT = "kept"  # 取得はできたが、手元より小さい（または空）だったので既存を残した
+
+
+@dataclasses.dataclass
+class RunTally:
+    """1回の実行で、日ごとの結果がどうだったかの内訳（実行の最後に要約として出す）。
+
+    KEPT の終了コードは保存成功と同じ 0 なので、ここで分けて数えないと保存と見分けがつかない。
+    1日につき結果は1つ（日付で持ち、後勝ち）。再試行や取り直しで同じ日を二度数えない。
+    失敗で終わった日は入らない（download_with_retry が取り除く）。
+    """
+
+    outcomes: dict[date, Outcome] = dataclasses.field(default_factory=dict)
+
+    def record(self, target_day: date, outcome: Outcome) -> None:
+        self.outcomes[target_day] = outcome
+
+    def discard(self, target_day: date) -> None:
+        self.outcomes.pop(target_day, None)
+
+    def days(self, outcome: Outcome) -> list[date]:
+        return sorted(d for d, o in self.outcomes.items() if o is outcome)
+
+    @property
+    def saved(self) -> list[date]:
+        return self.days(Outcome.SAVED)
+
+    @property
+    def empty(self) -> list[date]:
+        return self.days(Outcome.EMPTY)
+
+    @property
+    def kept(self) -> list[date]:
+        return self.days(Outcome.KEPT)
+
+
+async def download_single_date(target_day: date, data_dir: str, tally: RunTally | None = None) -> int:
     """指定日の全セッションの Transcript を取得して1ファイルに保存する。
+
+    tally を渡すと、成功した日の内訳（保存・録音なし・保持）を記録する。
 
     Returns:
         0 = データあり保存成功
@@ -550,9 +595,11 @@ async def download_single_date(target_day: date, data_dir: str) -> int:
                     # 再取得で0件になっても、既存の実データを空マークで潰さない
                     print(f"  → {target_day}: サーバーは0件だが既存データがあるため保持します。", file=sys.stderr)
                     _mark_verified(out_path)
+                    _tally(tally, Outcome.KEPT, target_day)
                     return 0
                 print(f"  → {target_day}: セッションはありませんでした。")
                 _atomic_write(out_path, "")
+                _tally(tally, Outcome.EMPTY, target_day)
                 return 2
             texts: list[str] = []
             for i, session in enumerate(sessions):
@@ -579,9 +626,11 @@ async def download_single_date(target_day: date, data_dir: str) -> int:
                 if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
                     print(f"  → {target_day}: サーバーは本文なしだが既存データがあるため保持します。", file=sys.stderr)
                     _mark_verified(out_path)
+                    _tally(tally, Outcome.KEPT, target_day)
                     return 0
                 print(f"  → {target_day}: セッション {len(sessions)} 件、いずれも本文なし。空マークを作成します。")
                 _atomic_write(out_path, "")
+                _tally(tally, Outcome.EMPTY, target_day)
                 return 2
 
             # 再取得で内容が既存より縮む場合は上書きしない（文字起こしは追記される
@@ -593,10 +642,12 @@ async def download_single_date(target_day: date, data_dir: str) -> int:
                     file=sys.stderr,
                 )
                 _mark_verified(out_path)
+                _tally(tally, Outcome.KEPT, target_day)
                 return 0
 
             _atomic_write(out_path, result)
             print(f"  → 保存しました: {out_path}")
+            _tally(tally, Outcome.SAVED, target_day)
             return 0
     except AuthRequiredError as e:
         print(f"  → 認証エラー: {e}", file=sys.stderr)
@@ -617,10 +668,17 @@ async def download_single_date(target_day: date, data_dir: str) -> int:
         return 1
 
 
+def _tally(tally: RunTally | None, outcome: Outcome, target_day: date) -> None:
+    if tally is not None:
+        tally.record(target_day, outcome)
+
+
 TRANSIENT_RETRY_WAIT_SEC = 15
 
 
-async def download_with_retry(target_day: date, data_dir: str, retries: int = 2, wait_sec: float | None = None) -> int:
+async def download_with_retry(
+    target_day: date, data_dir: str, retries: int = 2, wait_sec: float | None = None, tally: RunTally | None = None
+) -> int:
     """download_single_date を一時障害時にバックオフ付きで再試行するラッパー。
 
     実運用でサーバー切断(ReadError/ConnectError 等)が散発することが確認されて
@@ -629,18 +687,21 @@ async def download_with_retry(target_day: date, data_dir: str, retries: int = 2,
     認証失効（AUTH_EXIT）は待っても直らないので再試行しない。
     """
     wait = TRANSIENT_RETRY_WAIT_SEC if wait_sec is None else wait_sec
-    rc = await _download_confirming_auth(target_day, data_dir)
+    rc = await _download_confirming_auth(target_day, data_dir, tally)
     attempts = 0
     while rc == 1 and attempts < retries:
         attempts += 1
         print(f"  → {target_day}: {wait}秒後に再試行します ({attempts}/{retries})")
         await asyncio.sleep(wait)
-        rc = await _download_confirming_auth(target_day, data_dir)
+        rc = await _download_confirming_auth(target_day, data_dir, tally)
         wait *= 3  # バックオフ: 15秒 → 45秒
+    if tally is not None and rc not in (0, 2):
+        # 保存まで済んだ後に接続の後始末で失敗した等。失敗として数える日を、成功側にも残さない
+        tally.discard(target_day)
     return rc
 
 
-async def _download_confirming_auth(target_day: date, data_dir: str) -> int:
+async def _download_confirming_auth(target_day: date, data_dir: str, tally: RunTally | None = None) -> int:
     """1回分の取得。認証エラーになった時は、本当に失効したかをトークンエンドポイントで確かめる。
 
     MCP セッション側の認証エラーは、リフレッシュトークンが生きていても起きる（SDK は 401 を受けると
@@ -652,7 +713,7 @@ async def _download_confirming_auth(target_day: date, data_dir: str) -> int:
       （取り直しの最中に長く止まっていた時は、一時障害として 1）
     - 確かめられなかった（通信断など）→ 一時障害として 1
     """
-    rc = await download_single_date(target_day, data_dir)
+    rc = await download_single_date(target_day, data_dir, tally)
     if rc != AUTH_EXIT:
         return rc
     try:
@@ -664,7 +725,7 @@ async def _download_confirming_auth(target_day: date, data_dir: str) -> int:
         return 1
     print(f"  → {target_day}: トークンを更新できたので取り直します。")
     started = time.time()
-    rc = await download_single_date(target_day, data_dir)
+    rc = await download_single_date(target_day, data_dir, tally)
     if rc == AUTH_EXIT and time.time() - started > REFRESH_MARGIN_SEC:
         # 取り直しの最中に長く止まっていた（再びスリープした等）。更新したトークンがその間に
         # 切れただけかもしれないので失効と決めつけず、次の再試行で確かめ直す
@@ -947,23 +1008,45 @@ def _run(args: argparse.Namespace) -> None:
     _refresh_or_exit()
     print(f"=== mori 自動ダウンロード開始: 未取得 {len(missing)} 件 / 再取得 {len(refetch)} 件 ===")
     failed: list[date] = []
+    tally = RunTally()
+    started = time.time()
     for i, target in enumerate(targets, 1):
         print(f"\n[{i}/{len(targets)}] {target} を処理中...")
-        rc = asyncio.run(download_with_retry(target, DATA_DIR))
+        rc = asyncio.run(download_with_retry(target, DATA_DIR, tally=tally))
         if rc == AUTH_EXIT:
             # 残りの日も同じ理由で失敗するだけなので回さない（レート制限の待ち時間も無駄になる）
-            print(f"認証が失効しているため、{target} 以降の {len(targets) - i + 1} 日分を中断します。", file=sys.stderr)
+            undone = len(targets) - i + 1
+            print(f"認証が失効しているため、{target} 以降の {undone} 日分を中断します。", file=sys.stderr)
             if failed:
                 print(f"それまでに失敗した日付: {', '.join(str(d) for d in failed)}", file=sys.stderr)
+            _print_summary(tally, failed, started, undone=undone)
             sys.exit(AUTH_EXIT)
         if rc == 1:
             failed.append(target)
         if i < len(targets):
             time.sleep(BACKFILL_DAY_INTERVAL_SEC)
 
+    _print_summary(tally, failed, started)
     if failed:
         print(f"失敗した日付: {', '.join(str(d) for d in failed)}", file=sys.stderr)
         sys.exit(1)
+
+
+def _print_summary(tally: RunTally, failed: list[date], started: float, undone: int = 0) -> None:
+    """実行の要約を1行で出す。ログの行を数えなくても、何日分どうなったかが分かるようにする。"""
+    minutes = max(0, round((time.time() - started) / 60))
+    head = "中断" if undone else "完了"
+    undone_part = f" / 未処理 {undone} 日" if undone else ""
+    print(
+        f"\n=== {head}: 保存 {len(tally.saved)} 日 / 録音なし {len(tally.empty)} 日 / 保持 {len(tally.kept)} 日"
+        f" / 失敗 {len(failed)} 日{undone_part} / 所要 {minutes} 分 ==="
+    )
+    if tally.kept:
+        print(
+            f"保持した日付: {', '.join(str(d) for d in tally.kept)}"
+            "（サーバーの内容が手元より小さかったため、既存のファイルを残しました。"
+            "サーバー側を正として取り込み直す時は、そのファイルを別の場所へ退避してから --date で取得してください）"
+        )
 
 
 if __name__ == "__main__":
