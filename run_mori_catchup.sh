@@ -83,14 +83,14 @@ fi
 if [ ! -x "$PYTHON_BIN" ]; then
   fail_python_broken "実行ファイルがありません"
 fi
+# 実行ビットがあっても起動できない場合がある（リンク先の本体や共有ライブラリが消えた等）。
+# ロックの取り合いと取り違えないよう、ロックに使うモジュールを読み込めるかを先に確かめる
+"$PYTHON_BIN" -c 'import fcntl' >/dev/null 2>&1 || fail_python_broken "rc=$?"
 "$PYTHON_BIN" "$SCRIPT_DIR/runlock.py" 8
 LOCK_RC=$?
 if [ "$LOCK_RC" -eq "$SKIP_EXIT" ]; then
   log "another catchup in progress — skip"
   exit 0
-elif [ "$LOCK_RC" -eq 126 ] || [ "$LOCK_RC" -eq 127 ]; then
-  # 126 = 実行できない / 127 = 見つからない（シェルが返す値。ロックの取り合いではない）
-  fail_python_broken "rc=$LOCK_RC"
 elif [ "$LOCK_RC" -ne 0 ]; then
   # ロック確認自体ができない（runlock.py が壊れている等）。黙って止まらないよう失敗として数える
   count_failure

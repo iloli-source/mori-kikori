@@ -212,10 +212,11 @@ def test_catchup_skips_when_already_stamped_today(repo):
 
 
 def test_catchup_counts_failure_when_lock_helper_is_broken(repo):
-    # ロック確認自体が失敗（python が無い等）した場合は「未実施」ではなく失敗として通知対象にする
-    (repo / ".venv" / "bin" / "python3").unlink()
+    # ロック確認自体が失敗（runlock.py が壊れている等）した場合は「未実施」ではなく失敗として通知対象にする
+    (repo / "runlock.py").write_text("raise SystemExit(1)\n")
     r = _run(repo, "run_mori_catchup.sh")
-    assert r.returncode != 0
+    assert r.returncode == 1
+    assert "cannot take catchup lock (rc=1" in (repo / "logs" / "mori-catchup.log").read_text()
     assert not (repo / "logs" / ".last-success-date").exists()
     assert (repo / "logs" / ".consecutive-failures").read_text().strip() == "1"
 
@@ -262,3 +263,30 @@ def test_daily_reports_broken_python_in_its_own_log(repo):
     log = (repo / "logs" / "mori-cron.log").read_text()
     assert "Python を起動できません" in log
     assert "cannot take run lock" not in log
+
+
+def _python_that_cannot_start(repo: Path) -> None:
+    """実行ビットはあるが起動できない python3（リンク先の本体や共有ライブラリが消えた状態の代役）。"""
+    link = repo / ".venv" / "bin" / "python3"
+    link.unlink()
+    link.write_text("#!/nonexistent/python\n")
+    link.chmod(0o755)
+
+
+def test_catchup_reports_broken_python_when_interpreter_cannot_start(repo):
+    _python_that_cannot_start(repo)
+    r = _run(repo, "run_mori_catchup.sh")
+    assert r.returncode != 0
+    log = (repo / "logs" / "mori-catchup.log").read_text()
+    assert "Python を起動できません" in log
+    assert "cannot take catchup lock" not in log
+    assert log.count("notify:") == 1
+
+
+def test_daily_reports_broken_python_when_interpreter_cannot_start(repo):
+    _python_that_cannot_start(repo)
+    r = _run(repo, "run_mori_daily.sh")
+    assert r.returncode == 1
+    assert "Python を起動できません" in (repo / "logs" / "mori-cron.log").read_text()
+    # 手動実行でも無言で終わらない
+    assert "Python を起動できません" in r.stderr

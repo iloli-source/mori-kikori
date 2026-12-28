@@ -193,7 +193,7 @@ tail -3 logs/mori-cron.log         # 「END (exit=0)」で終わっていれば�
 
 ## トラブルシューティング
 
-- **「Python を起動できません」と記録・通知される**: `.venv/bin/python3` が起動できない状態。
+- **「Python を起動できません」と記録される**（launchd 運用の macOS ではデスクトップ通知も出る）: `.venv/bin/python3` が起動できない状態。
   Homebrew の Python で作った `.venv` は Homebrew 側の Python を指すリンクなので、Homebrew が
   その版を消す（更新・掃除）と動かなくなる。`.venv` を作り直せば直る（`data/` と `tokens.json` は
   そのまま使える）:

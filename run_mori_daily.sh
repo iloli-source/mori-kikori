@@ -33,19 +33,22 @@ fi
 # Python を起動できない時は、ロックの問題に見えない文言で記録する
 # （Homebrew が Python の旧マイナー版を消して .venv のリンクが切れた、等）
 python_broken() {
-  echo "$(date '+%F %T') Python を起動できません ($PYTHON_BIN, $1) — .venv が壊れています。README のトラブルシューティングの手順で作り直してください" >> "$LOG_FILE"
+  MSG="Python を起動できません ($PYTHON_BIN, $1) — .venv が壊れています。README のトラブルシューティングの手順で作り直してください"
+  echo "$(date '+%F %T') $MSG" >> "$LOG_FILE"
+  # 手動実行や cron のメール通知でも気づけるよう、標準エラーにも出す
+  echo "$MSG" >&2
   exit 1
 }
 if [ ! -x "$PYTHON_BIN" ]; then
   python_broken "実行ファイルがありません"
 fi
+# 実行ビットがあっても起動できない場合がある（リンク先の本体や共有ライブラリが消えた等）
+"$PYTHON_BIN" -c 'import fcntl' >/dev/null 2>&1 || python_broken "rc=$?"
 "$PYTHON_BIN" "$SCRIPT_DIR/runlock.py" 9
 LOCK_RC=$?
 if [ "$LOCK_RC" -eq "$SKIP_EXIT" ]; then
   echo "$(date '+%F %T') another run in progress, skip" >> "$LOG_FILE"
   exit $SKIP_EXIT
-elif [ "$LOCK_RC" -eq 126 ] || [ "$LOCK_RC" -eq 127 ]; then
-  python_broken "rc=$LOCK_RC"
 elif [ "$LOCK_RC" -ne 0 ]; then
   echo "$(date '+%F %T') cannot take run lock (rc=$LOCK_RC)" >> "$LOG_FILE"
   exit 1
