@@ -188,7 +188,8 @@ def collect(
     ledger = RetryLedger(data_dir)
     window_start = mori_fetch.default_backfill_start(data_dir, today, refetch_days)
     missing, refetch = mori_fetch.plan_backfill(data_dir, window_start, window_end, refetch_days)
-    refetch = sorted(set(refetch) | set(mori_fetch.carried_over_retries(ledger, today, window_start)))
+    carried = mori_fetch.carried_over_retries(ledger, today, window_end)
+    refetch = sorted((set(refetch) | set(carried)) - set(missing))
     recent = {window_end - timedelta(days=n) for n in range(refetch_days)}
 
     saved = mori_fetch.saved_days(data_dir, before=today)

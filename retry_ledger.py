@@ -19,6 +19,7 @@ class RetryLedger:
     def __init__(self, data_dir: str) -> None:
         self.path = os.path.join(data_dir, FILE_NAME)
         self._days: set[date] = set()
+        self._unreadable = False
         try:
             with open(self.path, encoding="utf-8", errors="replace") as f:
                 lines = f.read().splitlines()
@@ -26,6 +27,7 @@ class RetryLedger:
             return
         except OSError as e:
             print(f"警告: 失敗した日の記録を読めません（{self.path}: {e}）。記録なしとして続けます。", file=sys.stderr)
+            self._unreadable = True  # 読めなかった記録を、空の内容で上書きしない
             return
         for line in lines:
             try:
@@ -50,6 +52,8 @@ class RetryLedger:
 
     def _save(self) -> None:
         """tmp → rename で書く。記録が空になったらファイルを消す。失敗しても例外にしない。"""
+        if self._unreadable:
+            return
         try:
             if not self._days:
                 try:
