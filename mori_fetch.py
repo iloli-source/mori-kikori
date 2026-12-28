@@ -40,7 +40,6 @@ import urllib.parse
 import webbrowser
 from contextlib import AsyncExitStack
 from datetime import date, datetime, timedelta, timezone
-from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 import httpx2
@@ -741,13 +740,13 @@ async def _download_confirming_auth(target_day: date, data_dir: str, tally: RunT
     return rc
 
 
-def newest_saved_day(data_dir: str, before: date) -> date | None:
-    """data/ にあるファイルのうち、before より前で最も新しい日付（無ければ None）。"""
-    newest: date | None = None
+def saved_days(data_dir: str, before: date) -> list[date]:
+    """data/ に保存済み（空マークを含む）の日付のうち、before より前のものを古い順に返す。"""
     try:
         names = os.listdir(data_dir)
     except OSError:
-        return None
+        return []
+    days = []
     for name in names:
         if not (name.startswith(FILE_PREFIX) and name.endswith(".txt")):
             continue
@@ -755,30 +754,50 @@ def newest_saved_day(data_dir: str, before: date) -> date | None:
             day = date.fromisoformat(name[len(FILE_PREFIX) : -len(".txt")])
         except ValueError:
             continue  # 日付として読めない名前は対象外
-        if day < before and (newest is None or day > newest):
-            newest = day
-    return newest
+        if day < before:
+            days.append(day)
+    return sorted(days)
 
 
-class WidenedStart(NamedTuple):
-    start: date
-    newest: date
+def default_backfill_start(data_dir: str, today: date, refetch_days: int) -> date:
+    """範囲指定なしのバックフィルの開始日。
 
+    ふだんは直近 DEFAULT_DAYS_BACK 日。それより前に未取得の日が残っている時（長く止まっていた、
+    回収の途中で失敗した日がある等）は、いちばん古い未取得の日から、確定前に取った分を取り直す
+    日数ぶん遡った所まで広げる。
 
-def _start_after_long_outage(data_dir: str, today: date, refetch_days: int) -> WidenedStart | None:
-    """長く止まっていた後の、範囲指定なしバックフィルの開始日（広げる必要が無ければ None）。
-
-    既定の範囲（直近 DEFAULT_DAYS_BACK 日）より前で取得が止まっていた場合、そのままでは
-    止まっていた期間の前半が永久に取られない。最後に取得できた日から、確定前に取った分を
-    取り直す日数ぶん遡った所を開始日にする。遡るのは MAX_CATCHUP_DAYS 日まで。
-    data/ が空の時は広げない（初回に大量取得しない）。
+    - 見るのは「最新ファイルの日付」ではなく「残っている穴」。最新の日が1つ保存されただけで
+      回収をやめてしまうと、回収中に失敗した日や、先に単日実行した時の古い穴が黙って捨てられる
+    - 最初に保存した日より前へは遡らない（使い始める前の日を取りに行かない）
+    - 遡るのは MAX_CATCHUP_DAYS 日まで。data/ が空の時は広げない（初回に大量取得しない）
     """
-    newest = newest_saved_day(data_dir, today)
     default_start = today - timedelta(days=DEFAULT_DAYS_BACK)
-    if newest is None or newest >= default_start:
-        return None
-    start = max(newest - timedelta(days=refetch_days), today - timedelta(days=MAX_CATCHUP_DAYS))
-    return WidenedStart(start=start, newest=newest)
+    saved = saved_days(data_dir, before=today)
+    if not saved:
+        return default_start
+    oldest_allowed = max(saved[0], today - timedelta(days=MAX_CATCHUP_DAYS))
+    if oldest_allowed >= default_start:
+        return default_start
+    missing = find_missing_dates(data_dir, oldest_allowed, today - timedelta(days=1))
+    if not missing:
+        return default_start
+    return min(default_start, max(missing[0] - timedelta(days=refetch_days), oldest_allowed))
+
+
+def plan_backfill(data_dir: str, start: date, end: date, refetch_days: int) -> tuple[list[date], list[date]]:
+    """バックフィルの対象日を (未取得の日, 取得済みだが取り直す日) で返す。
+
+    mori は文字起こし完了まで最大7日かかることがあるため、直近 refetch_days 日は取得済みでも
+    再取得して、遅れて確定した発話を取り込む。加えて、確定前に取得したまま直近の窓から外れた日
+    （長い電源断・認証失効の後など）も拾う。refetch_days が 0 なら取り直しはしない。
+    """
+    missing = find_missing_dates(data_dir, start, end)
+    refetch: list[date] = []
+    if refetch_days > 0:
+        recent = [end - timedelta(days=n) for n in range(refetch_days) if end - timedelta(days=n) >= start]
+        unsettled = find_unsettled_dates(data_dir, start, end, refetch_days)
+        refetch = sorted(d for d in set(recent) | set(unsettled) if d not in missing)
+    return missing, refetch
 
 
 def find_missing_dates(data_dir: str, start_date: date, end_date: date) -> list[date]:
@@ -979,25 +998,35 @@ def main() -> None:
         sys.exit(runlock.SKIP_EXIT)
 
 
-def _refetch_days_from_env() -> int:
-    """日次実行が使う再取得の日数（MORI_REFETCH_DAYS。不正な値は既定に倒す）。"""
+def _refetch_days_from_env() -> tuple[int | None, str | None]:
+    """環境変数で指定された再取得の日数と、その説明（--status の表示用）。未指定なら (None, None)。"""
+    raw = os.environ.get("MORI_REFETCH_DAYS")
+    if raw is None:
+        return None, None
     try:
-        value = int(os.environ.get("MORI_REFETCH_DAYS", DEFAULT_REFETCH_DAYS))
+        value = int(raw)
     except ValueError:
-        return DEFAULT_REFETCH_DAYS
-    return value if value >= 0 else DEFAULT_REFETCH_DAYS
+        value = -1
+    if value < 0:
+        return DEFAULT_REFETCH_DAYS, (
+            f"MORI_REFETCH_DAYS={raw!r} は不正な値です。このままでは定時実行が失敗します。"
+            f"ここでは既定の {DEFAULT_REFETCH_DAYS} 日で表示しています"
+        )
+    return value, "環境変数 MORI_REFETCH_DAYS"
 
 
 def _print_status() -> None:
     # status_report は mori_fetch を読み込むので、循環を避けて使う時に読み込む
     import status_report
 
+    refetch_days, refetch_note = _refetch_days_from_env()
     status = status_report.collect(
         data_dir=DATA_DIR,
         logs_dir=LOGS_DIR,
         tokens_path=FileTokenStorage().path,
         today=_today_jst(),
-        refetch_days=_refetch_days_from_env(),
+        refetch_days=refetch_days,
+        refetch_note=refetch_note,
     )
     print(status_report.render(status))
 
@@ -1057,14 +1086,12 @@ def _run(args: argparse.Namespace) -> None:
     except ValueError:
         print("エラー: 日付は YYYY-MM-DD 形式で指定してください。", file=sys.stderr)
         sys.exit(1)
-    if args.start_date is None and args.days_back is None:
-        widened = _start_after_long_outage(DATA_DIR, today, args.refetch_recent or DEFAULT_REFETCH_DAYS)
-        if widened is not None:
-            print(
-                f"最後に取得できた日（{widened.newest}）から {DEFAULT_DAYS_BACK} 日を超えて空いているため、"
-                f"{widened.start} まで遡って回収します。"
-            )
-            start = widened.start
+    if args.start_date is None and args.days_back is None and args.end_date is None:
+        # 範囲を何も指定していない時だけ、古い穴の回収に広げる（指定した時は指定どおりの範囲だけを見る）
+        widened = default_backfill_start(DATA_DIR, today, args.refetch_recent)
+        if widened < start:
+            print(f"{DEFAULT_DAYS_BACK} 日より前に未取得の日があるため、{widened} まで遡って回収します。")
+            start = widened
     if end >= today:
         print(
             f"エラー: --end-date に当日以降 ({end}) は指定できません。"
@@ -1076,17 +1103,7 @@ def _run(args: argparse.Namespace) -> None:
         print(f"エラー: 開始日 {start} が終了日 {end} より後です。範囲を確認してください。", file=sys.stderr)
         sys.exit(1)
 
-    missing = find_missing_dates(DATA_DIR, start, end)
-
-    # mori は文字起こし完了まで最大7日かかることがあるため、直近N日は
-    # 取得済みでも再取得して遅れて確定した発話を取り込む（--refetch-recent）。
-    # 加えて、確定前に取得したまま直近N日の窓から外れた日（長い電源断・認証失効の後など）も拾う
-    refetch: list[date] = []
-    if args.refetch_recent > 0:
-        recent = [end - timedelta(days=n) for n in range(args.refetch_recent) if end - timedelta(days=n) >= start]
-        unsettled = find_unsettled_dates(DATA_DIR, start, end, args.refetch_recent)
-        refetch = sorted(d for d in set(recent) | set(unsettled) if d not in missing)
-
+    missing, refetch = plan_backfill(DATA_DIR, start, end, args.refetch_recent)
     targets = sorted(set(missing) | set(refetch))
     if not targets:
         print(f"{start} から {end} までの全日付が処理済みです（空マーク含む）。")

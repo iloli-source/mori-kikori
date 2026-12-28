@@ -173,10 +173,62 @@ class TestLongOutageWidensDefaultRange:
 
         fetched = run(["--refetch-recent", "8"])
 
-        # 最新ファイルの日から再取得の日数ぶん遡った所から、きのうまで
-        assert fetched[0] == newest - timedelta(days=8)
+        # 止まる直前の日（確定前に取ったきり）から、きのうまで。最初に保存した日より前へは遡らない
+        assert fetched[0] == newest
         assert fetched[-1] == TODAY - timedelta(days=1)
-        assert len(fetched) == 58
+        assert len(fetched) == 50
+
+    def test_days_before_the_outage_fetched_before_settling_are_refetched(self, tmp_path, run):
+        # 止まる直前の数日は確定前に取ったきり。再取得の日数ぶん遡って取り直す
+        for n in range(50, 71):
+            day = TODAY - timedelta(days=n)
+            _write(tmp_path, day, fetched_on=day + timedelta(days=1), content="確定前")
+
+        fetched = run(["--refetch-recent", "5"])
+
+        # いちばん古い未取得の日（49日前）から5日遡った所から始まる（常に8ではなく、指定した日数）
+        assert fetched[0] == TODAY - timedelta(days=54)
+
+    def test_day_that_failed_during_recovery_is_retried_on_the_next_run(self, tmp_path, run):
+        # 反例: 回収の途中で1日だけ失敗し、ほかは保存できた。「最新ファイルが新しい」ことを理由に
+        # 30日の範囲へ戻ると、失敗した日は二度と対象にならない
+        for n in range(1, 71):
+            day = TODAY - timedelta(days=n)
+            _write(tmp_path, day, fetched_on=TODAY, content="回収済み")
+        failed_day = TODAY - timedelta(days=45)
+        os.unlink(os.path.join(str(tmp_path), f"{mori_fetch.FILE_PREFIX}{failed_day.isoformat()}.txt"))
+
+        fetched = run([])
+
+        assert failed_day in fetched
+
+    def test_single_day_run_after_an_outage_does_not_cancel_the_recovery(self, tmp_path, run):
+        # 反例: 再ログイン後に --days-ago 1 で1日だけ試した。その1ファイルで「止まっていない」と判定しない
+        newest = TODAY - timedelta(days=50)
+        _write(tmp_path, newest, fetched_on=newest + timedelta(days=9), content="止まる直前")
+        _write(tmp_path, TODAY - timedelta(days=1), fetched_on=TODAY, content="試しに1日")
+
+        fetched = run([])
+
+        assert fetched[0] == newest + timedelta(days=1)
+
+    @pytest.mark.parametrize("days_ago,widens", [(31, False), (32, True)])
+    def test_boundary_of_the_default_range(self, tmp_path, run, days_ago, widens):
+        # 既定の範囲は30日前から。最初の穴がその中に収まるなら広げない
+        newest = TODAY - timedelta(days=days_ago)
+        _write(tmp_path, newest, fetched_on=newest + timedelta(days=9), content="確定済み")
+
+        fetched = run([])
+
+        expected = newest + timedelta(days=1) if widens else TODAY - timedelta(days=30)
+        assert fetched[0] == expected
+
+    def test_end_date_only_is_an_explicit_range_and_is_not_widened(self, tmp_path, run):
+        _write(tmp_path, TODAY - timedelta(days=50), fetched_on=TODAY - timedelta(days=41), content="止まる直前")
+
+        fetched = run(["--end-date", (TODAY - timedelta(days=2)).isoformat()])
+
+        assert fetched[0] == TODAY - timedelta(days=30)
 
     def test_widening_is_announced(self, tmp_path, run, capsys):
         newest = TODAY - timedelta(days=50)
@@ -184,7 +236,15 @@ class TestLongOutageWidensDefaultRange:
 
         run([])
 
-        assert f"{newest}" in capsys.readouterr().out
+        assert f"{newest + timedelta(days=1)} まで遡って回収します" in capsys.readouterr().out
+
+    def test_no_announcement_in_normal_operation(self, tmp_path, run, capsys):
+        for n in range(1, 31):
+            _write(tmp_path, TODAY - timedelta(days=n), fetched_on=TODAY, content="確定")
+
+        run([])
+
+        assert "遡って回収" not in capsys.readouterr().out
 
     def test_widening_is_capped_at_180_days(self, tmp_path, run):
         _write(tmp_path, TODAY - timedelta(days=400), fetched_on=TODAY - timedelta(days=399), content="大昔")
@@ -229,4 +289,4 @@ class TestLongOutageWidensDefaultRange:
 
         fetched = run([])
 
-        assert fetched[0] == TODAY - timedelta(days=58)
+        assert fetched[0] == TODAY - timedelta(days=49)
