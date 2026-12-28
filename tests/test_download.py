@@ -472,6 +472,9 @@ class TestRefreshOrExit:
         assert exc_info.value.code == 1
 
 
+EMPTY_TRANSCRIPT = {"object": {"transcript": {"title": "T", "utterances": []}}}
+
+
 class TestRunTally:
     """1日ごとの結果の内訳。保持（ガードが働いて既存を残した）を保存と区別する。"""
 
@@ -518,15 +521,103 @@ class TestRunTally:
 
         assert (tally.saved, tally.empty, tally.kept) == ([], [], [])
 
-    def test_tally_reaches_the_day_through_retry_and_auth_confirmation(self, tmp_path, stubbed):
-        from mori_fetch import download_with_retry
-
-        stubbed(StubClient(list_response={"sessions": [SESSION]}, fetch_response=TRANSCRIPT))
+    def test_sessions_without_text_are_tallied_as_empty(self, tmp_path, stubbed):
+        stubbed(StubClient(list_response={"sessions": [SESSION]}, fetch_response=EMPTY_TRANSCRIPT))
         tally = mori_fetch.RunTally()
 
-        asyncio.run(download_with_retry(DAY, str(tmp_path), wait_sec=0, tally=tally))
+        asyncio.run(download_single_date(DAY, str(tmp_path), tally=tally))
 
+        assert (tally.saved, tally.empty, tally.kept) == ([], [DAY], [])
+
+    def test_sessions_without_text_over_existing_data_are_tallied_as_kept(self, tmp_path, stubbed):
+        _out(tmp_path).write_text("既存", encoding="utf-8")
+        stubbed(StubClient(list_response={"sessions": [SESSION]}, fetch_response=EMPTY_TRANSCRIPT))
+        tally = mori_fetch.RunTally()
+
+        asyncio.run(download_single_date(DAY, str(tmp_path), tally=tally))
+
+        assert (tally.saved, tally.empty, tally.kept) == ([], [], [DAY])
+
+    def test_day_saved_on_a_backoff_retry_is_tallied(self, tmp_path, stubbed):
+        from mori_fetch import download_with_retry
+
+        calls = {"n": 0}
+
+        class DownOnce(StubClient):
+            async def call_tool_json(self, name, args):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RuntimeError("down")
+                return await StubClient.call_tool_json(self, name, args)
+
+        stubbed(DownOnce(list_response={"sessions": [SESSION]}, fetch_response=TRANSCRIPT))
+        tally = mori_fetch.RunTally()
+
+        rc = asyncio.run(download_with_retry(DAY, str(tmp_path), wait_sec=0, tally=tally))
+
+        assert rc == 0
         assert tally.saved == [DAY]
+
+    def test_day_saved_after_auth_confirmation_is_tallied(self, tmp_path, stubbed, monkeypatch):
+        from mori_fetch import download_with_retry
+
+        calls = {"n": 0}
+
+        class ExpiredOnce(StubClient):
+            async def call_tool_json(self, name, args):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise mori_fetch.AuthRequiredError("expired")
+                return await StubClient.call_tool_json(self, name, args)
+
+        stubbed(ExpiredOnce(list_response={"sessions": [SESSION]}, fetch_response=TRANSCRIPT))
+
+        async def refreshed():
+            pass
+
+        monkeypatch.setattr(mori_fetch, "ensure_fresh_token", refreshed)
+        tally = mori_fetch.RunTally()
+
+        rc = asyncio.run(download_with_retry(DAY, str(tmp_path), retries=0, wait_sec=0, tally=tally))
+
+        assert rc == 0
+        assert tally.saved == [DAY]
+
+    def test_day_is_counted_once_when_cleanup_fails_after_saving(self, tmp_path, stubbed):
+        # 反例: 保存まで済んだ後に接続の後始末が失敗すると終了コードは 1 になり、再試行でもう一度保存する
+        from mori_fetch import download_with_retry
+
+        exits = {"n": 0}
+
+        class CleanupFailsOnce(StubClient):
+            async def __aexit__(self, *exc):
+                exits["n"] += 1
+                if exits["n"] == 1:
+                    raise RuntimeError("cleanup failed")
+
+        stubbed(CleanupFailsOnce(list_response={"sessions": [SESSION]}, fetch_response=TRANSCRIPT))
+        tally = mori_fetch.RunTally()
+
+        rc = asyncio.run(download_with_retry(DAY, str(tmp_path), wait_sec=0, tally=tally))
+
+        assert rc == 0
+        assert tally.saved == [DAY]
+
+    def test_day_that_ends_in_failure_is_not_tallied_as_saved(self, tmp_path, stubbed):
+        # 後始末が毎回失敗して失敗で終わる日を、「保存」と「失敗」の両方に数えない
+        from mori_fetch import download_with_retry
+
+        class CleanupAlwaysFails(StubClient):
+            async def __aexit__(self, *exc):
+                raise RuntimeError("cleanup failed")
+
+        stubbed(CleanupAlwaysFails(list_response={"sessions": [SESSION]}, fetch_response=TRANSCRIPT))
+        tally = mori_fetch.RunTally()
+
+        rc = asyncio.run(download_with_retry(DAY, str(tmp_path), retries=1, wait_sec=0, tally=tally))
+
+        assert rc == 1
+        assert (tally.saved, tally.empty, tally.kept) == ([], [], [])
 
 
 class TestBackfillSummaryLine:
@@ -541,7 +632,7 @@ class TestBackfillSummaryLine:
             rc, outcome = script[len(seen)]
             seen.append(target_day)
             if outcome and tally is not None:
-                getattr(tally, outcome).append(target_day)
+                tally.record(target_day, mori_fetch.Outcome(outcome))
             return rc
 
         monkeypatch.setattr(mori_fetch, "DATA_DIR", str(tmp_path))

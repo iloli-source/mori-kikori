@@ -26,8 +26,9 @@ mcp SDK はトークン有効期限をプロセス内にしか保持せず、再
 """
 
 import argparse
-import dataclasses
 import asyncio
+import dataclasses
+import enum
 import glob
 import http.server
 import json
@@ -529,18 +530,45 @@ def _mark_verified(path: str) -> None:
     os.utime(path, None)
 
 
+class Outcome(enum.Enum):
+    """取得に成功した日の結果。"""
+
+    SAVED = "saved"  # 新しい内容を保存した
+    EMPTY = "empty"  # 録音なし（空マークを書いた）
+    KEPT = "kept"  # 取得はできたが、手元より小さい（または空）だったので既存を残した
+
+
 @dataclasses.dataclass
 class RunTally:
     """1回の実行で、日ごとの結果がどうだったかの内訳（実行の最後に要約として出す）。
 
-    kept は「取得はできたが、手元の内容より小さい（または空）だったので既存を残した日」。
-    終了コードは保存成功と同じ 0 なので、ここで分けて数えないと保存と見分けがつかない。
-    失敗した日は入らない（終了コードで分かる。再試行で成功すれば成功側に入る）。
+    KEPT の終了コードは保存成功と同じ 0 なので、ここで分けて数えないと保存と見分けがつかない。
+    1日につき結果は1つ（日付で持ち、後勝ち）。再試行や取り直しで同じ日を二度数えない。
+    失敗で終わった日は入らない（download_with_retry が取り除く）。
     """
 
-    saved: list[date] = dataclasses.field(default_factory=list)
-    empty: list[date] = dataclasses.field(default_factory=list)
-    kept: list[date] = dataclasses.field(default_factory=list)
+    outcomes: dict[date, Outcome] = dataclasses.field(default_factory=dict)
+
+    def record(self, target_day: date, outcome: Outcome) -> None:
+        self.outcomes[target_day] = outcome
+
+    def discard(self, target_day: date) -> None:
+        self.outcomes.pop(target_day, None)
+
+    def days(self, outcome: Outcome) -> list[date]:
+        return sorted(d for d, o in self.outcomes.items() if o is outcome)
+
+    @property
+    def saved(self) -> list[date]:
+        return self.days(Outcome.SAVED)
+
+    @property
+    def empty(self) -> list[date]:
+        return self.days(Outcome.EMPTY)
+
+    @property
+    def kept(self) -> list[date]:
+        return self.days(Outcome.KEPT)
 
 
 async def download_single_date(target_day: date, data_dir: str, tally: RunTally | None = None) -> int:
@@ -567,11 +595,11 @@ async def download_single_date(target_day: date, data_dir: str, tally: RunTally 
                     # 再取得で0件になっても、既存の実データを空マークで潰さない
                     print(f"  → {target_day}: サーバーは0件だが既存データがあるため保持します。", file=sys.stderr)
                     _mark_verified(out_path)
-                    _tally(tally, "kept", target_day)
+                    _tally(tally, Outcome.KEPT, target_day)
                     return 0
                 print(f"  → {target_day}: セッションはありませんでした。")
                 _atomic_write(out_path, "")
-                _tally(tally, "empty", target_day)
+                _tally(tally, Outcome.EMPTY, target_day)
                 return 2
             texts: list[str] = []
             for i, session in enumerate(sessions):
@@ -598,11 +626,11 @@ async def download_single_date(target_day: date, data_dir: str, tally: RunTally 
                 if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
                     print(f"  → {target_day}: サーバーは本文なしだが既存データがあるため保持します。", file=sys.stderr)
                     _mark_verified(out_path)
-                    _tally(tally, "kept", target_day)
+                    _tally(tally, Outcome.KEPT, target_day)
                     return 0
                 print(f"  → {target_day}: セッション {len(sessions)} 件、いずれも本文なし。空マークを作成します。")
                 _atomic_write(out_path, "")
-                _tally(tally, "empty", target_day)
+                _tally(tally, Outcome.EMPTY, target_day)
                 return 2
 
             # 再取得で内容が既存より縮む場合は上書きしない（文字起こしは追記される
@@ -614,12 +642,12 @@ async def download_single_date(target_day: date, data_dir: str, tally: RunTally 
                     file=sys.stderr,
                 )
                 _mark_verified(out_path)
-                _tally(tally, "kept", target_day)
+                _tally(tally, Outcome.KEPT, target_day)
                 return 0
 
             _atomic_write(out_path, result)
             print(f"  → 保存しました: {out_path}")
-            _tally(tally, "saved", target_day)
+            _tally(tally, Outcome.SAVED, target_day)
             return 0
     except AuthRequiredError as e:
         print(f"  → 認証エラー: {e}", file=sys.stderr)
@@ -640,9 +668,9 @@ async def download_single_date(target_day: date, data_dir: str, tally: RunTally 
         return 1
 
 
-def _tally(tally: RunTally | None, kind: str, target_day: date) -> None:
+def _tally(tally: RunTally | None, outcome: Outcome, target_day: date) -> None:
     if tally is not None:
-        getattr(tally, kind).append(target_day)
+        tally.record(target_day, outcome)
 
 
 TRANSIENT_RETRY_WAIT_SEC = 15
@@ -667,6 +695,9 @@ async def download_with_retry(
         await asyncio.sleep(wait)
         rc = await _download_confirming_auth(target_day, data_dir, tally)
         wait *= 3  # バックオフ: 15秒 → 45秒
+    if tally is not None and rc not in (0, 2):
+        # 保存まで済んだ後に接続の後始末で失敗した等。失敗として数える日を、成功側にも残さない
+        tally.discard(target_day)
     return rc
 
 
