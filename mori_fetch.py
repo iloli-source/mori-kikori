@@ -45,7 +45,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.auth import AuthorizationCodeResult, OAuthClientMetadata, OAuthToken
 
 import runlock
-from auth_store import TOKENS_FILE, FileTokenStorage
+from auth_store import FileTokenStorage
 
 MCP_URL = "https://mcp.mori.to"
 TOKEN_ENDPOINT = "https://mcp.mori.to/oauth/token"
@@ -709,12 +709,27 @@ def find_unsettled_dates(data_dir: str, start_date: date, end_date: date, settle
 
 
 async def do_login() -> int:
-    """ブラウザで OAuth 認証を行い、接続確認まで実施する。"""
-    async with MoriClient(interactive=True) as client:
-        tools = await client.session.list_tools()
-        names = [t.name for t in tools.tools]
-        print(f"認証成功。利用可能ツール: {', '.join(names)}")
-        print(f"トークン保存先: {TOKENS_FILE}")
+    """ブラウザで OAuth 認証を行い、接続確認まで実施する。
+
+    保存済みのクライアント登録とトークンは、始める前に退避して捨てる。サーバー側で無効になった
+    登録を使い回すと、--login をやり直しても同じ登録で認可に進んで失敗し続けるため
+    （SDK は保存済みの登録があれば登録し直さない）。失敗・中断した時は退避から元に戻すので、
+    やり直そうとしただけで動いていた認証を失うことはない。
+    捨てるのは利用者が --login を実行した時だけで、定時実行は拒否されても登録を捨てない。
+    """
+    storage = FileTokenStorage()
+    backup = storage.set_aside()
+    try:
+        async with MoriClient(interactive=True) as client:
+            tools = await client.session.list_tools()
+            names = [t.name for t in tools.tools]
+            print(f"認証成功。利用可能ツール: {', '.join(names)}")
+            print(f"トークン保存先: {storage.path}")
+    except BaseException:
+        # Ctrl-C やタイムアウトも含め、どんな終わり方でも元の認証に戻す
+        storage.restore(backup)
+        raise
+    storage.discard_backup(backup)
     return 0
 
 

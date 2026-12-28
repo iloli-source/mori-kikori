@@ -210,6 +210,8 @@ tail -3 logs/mori-cron.log         # 「END (exit=0)」で終わっていれば�
   `mv .venv .venv.broken && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`
 - **「認証が失効しています」エラー**: 30 日以上実行されなかった等でリフレッシュトークンが失効。
   リポジトリ直下で `.venv/bin/python mori_fetch.py --login` を実行して再サインインする
+  （`--login` は保存済みのクライアント登録も捨てて登録からやり直すので、登録側が無効になっていた場合も
+  これだけで直る。失敗・中断した時は元の認証に戻る）
 - **30 日を超えて止まっていた場合**: 再ログイン後、デフォルトのバックフィルは過去 30 日分しか
   見ないため、それより前の欠落日は `--days-back 90` や `--start-date 2026-06-01` のように
   範囲を広げて一度手動実行すれば回収できる
