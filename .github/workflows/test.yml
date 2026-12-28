@@ -22,10 +22,11 @@ jobs:
       matrix:
         os: [ubuntu-latest]
         python: ["3.11", "3.12", "3.14"]
-        # macOS のランナーは順番待ちが長く、複数並べると割り当てられないまま打ち切られる。
-        # launchd まわりのシェルは macOS で確かめたいので、1つだけ回す
+        # launchd まわりのシェルは macOS で確かめたいので、1つだけ回す。
+        # arm64 の macOS ランナー（macos-latest）は不足していて、割り当てられないまま打ち切られることが
+        # 続いたため、Intel のランナーを使う
         include:
-          - os: macos-latest
+          - os: macos-15-intel
             python: "3.14"
     steps:
       - uses: actions/checkout@v7
