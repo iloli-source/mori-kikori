@@ -470,3 +470,116 @@ class TestRefreshOrExit:
             mori_fetch._refresh_or_exit()
 
         assert exc_info.value.code == 1
+
+
+class TestRunTally:
+    """1日ごとの結果の内訳。保持（ガードが働いて既存を残した）を保存と区別する。"""
+
+    def test_saved_day_is_tallied_as_saved(self, tmp_path, stubbed):
+        stubbed(StubClient(list_response={"sessions": [SESSION]}, fetch_response=TRANSCRIPT))
+        tally = mori_fetch.RunTally()
+
+        asyncio.run(download_single_date(DAY, str(tmp_path), tally=tally))
+
+        assert (tally.saved, tally.empty, tally.kept) == ([DAY], [], [])
+
+    def test_day_without_recordings_is_tallied_as_empty(self, tmp_path, stubbed):
+        stubbed(StubClient(list_response={"sessions": []}))
+        tally = mori_fetch.RunTally()
+
+        asyncio.run(download_single_date(DAY, str(tmp_path), tally=tally))
+
+        assert (tally.saved, tally.empty, tally.kept) == ([], [DAY], [])
+
+    def test_shrunken_refetch_is_tallied_as_kept_not_saved(self, tmp_path, stubbed):
+        _out(tmp_path).write_text("既存の長い内容" * 100, encoding="utf-8")
+        stubbed(StubClient(list_response={"sessions": [SESSION]}, fetch_response=TRANSCRIPT))
+        tally = mori_fetch.RunTally()
+
+        rc = asyncio.run(download_single_date(DAY, str(tmp_path), tally=tally))
+
+        assert rc == 0
+        assert (tally.saved, tally.empty, tally.kept) == ([], [], [DAY])
+
+    def test_zero_sessions_over_existing_data_is_tallied_as_kept(self, tmp_path, stubbed):
+        _out(tmp_path).write_text("既存", encoding="utf-8")
+        stubbed(StubClient(list_response={"sessions": []}))
+        tally = mori_fetch.RunTally()
+
+        asyncio.run(download_single_date(DAY, str(tmp_path), tally=tally))
+
+        assert (tally.saved, tally.empty, tally.kept) == ([], [], [DAY])
+
+    def test_failed_day_is_not_tallied_as_anything(self, tmp_path, stubbed):
+        stubbed(StubClient(list_response={"sessions": [SESSION]}, fetch_error=RuntimeError("boom")))
+        tally = mori_fetch.RunTally()
+
+        asyncio.run(download_single_date(DAY, str(tmp_path), tally=tally))
+
+        assert (tally.saved, tally.empty, tally.kept) == ([], [], [])
+
+    def test_tally_reaches_the_day_through_retry_and_auth_confirmation(self, tmp_path, stubbed):
+        from mori_fetch import download_with_retry
+
+        stubbed(StubClient(list_response={"sessions": [SESSION]}, fetch_response=TRANSCRIPT))
+        tally = mori_fetch.RunTally()
+
+        asyncio.run(download_with_retry(DAY, str(tmp_path), wait_sec=0, tally=tally))
+
+        assert tally.saved == [DAY]
+
+
+class TestBackfillSummaryLine:
+    def _run_main(self, monkeypatch, tmp_path, script):
+        """script: 日ごとの (終了コード, 内訳の名前 or None)。"""
+        import sys as _sys
+
+        today = date(2026, 9, 1)
+        seen = []
+
+        async def fake_download(target_day, data_dir, tally=None, **kw):
+            rc, outcome = script[len(seen)]
+            seen.append(target_day)
+            if outcome and tally is not None:
+                getattr(tally, outcome).append(target_day)
+            return rc
+
+        monkeypatch.setattr(mori_fetch, "DATA_DIR", str(tmp_path))
+        monkeypatch.setattr(mori_fetch, "_today_jst", lambda: today)
+        monkeypatch.setattr(mori_fetch, "_refresh_or_exit", lambda: None)
+        monkeypatch.setattr(mori_fetch, "download_with_retry", fake_download)
+        monkeypatch.setattr(mori_fetch, "BACKFILL_DAY_INTERVAL_SEC", 0)
+        monkeypatch.setattr(_sys, "argv", ["mori_fetch.py", "--days-back", str(len(script))])
+        try:
+            mori_fetch.main()
+            code = 0
+        except SystemExit as e:
+            code = e.code or 0
+        return code, seen
+
+    def test_summary_counts_each_kind_of_day(self, monkeypatch, tmp_path, capsys):
+        code, seen = self._run_main(monkeypatch, tmp_path, [(0, "saved"), (2, "empty"), (0, "kept"), (0, "saved")])
+
+        out = capsys.readouterr().out
+        assert code == 0
+        assert "=== 完了: 保存 2 日 / 録音なし 1 日 / 保持 1 日 / 失敗 0 日 / 所要 " in out
+        # 保持した日は、どの日かと、取り込み直し方が分かる
+        assert f"保持した日付: {seen[2]}" in out
+        assert "--date" in out
+
+    def test_summary_is_printed_even_when_days_failed(self, monkeypatch, tmp_path, capsys):
+        code, _ = self._run_main(monkeypatch, tmp_path, [(0, "saved"), (1, None)])
+
+        assert code == 1
+        assert "=== 完了: 保存 1 日 / 録音なし 0 日 / 保持 0 日 / 失敗 1 日 / 所要 " in capsys.readouterr().out
+
+    def test_summary_reports_days_left_undone_on_auth_expiry(self, monkeypatch, tmp_path, capsys):
+        code, _ = self._run_main(monkeypatch, tmp_path, [(0, "saved"), (77, None), (0, "saved")])
+
+        assert code == 77
+        assert "=== 中断: 保存 1 日 / 録音なし 0 日 / 保持 0 日 / 失敗 0 日 / 未処理 2 日 / 所要 " in capsys.readouterr().out
+
+    def test_no_kept_line_when_nothing_was_kept(self, monkeypatch, tmp_path, capsys):
+        self._run_main(monkeypatch, tmp_path, [(0, "saved")])
+
+        assert "保持した日付" not in capsys.readouterr().out
