@@ -74,6 +74,10 @@ class FileTokenStorage:
         finally:
             os.close(fd)
 
+    def has_tokens(self) -> bool:
+        """トークンが保存されているか（認可とトークン交換まで済んだか）。"""
+        return bool(self._load().get("tokens"))
+
     async def get_tokens(self) -> OAuthToken | None:
         """保存済みトークンを返す。expires_in は取得時刻からの残り秒数に補正する。
 

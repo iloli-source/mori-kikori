@@ -27,6 +27,7 @@ mcp SDK はトークン有効期限をプロセス内にしか保持せず、再
 
 import argparse
 import asyncio
+import glob
 import http.server
 import json
 import os
@@ -45,7 +46,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.auth import AuthorizationCodeResult, OAuthClientMetadata, OAuthToken
 
 import runlock
-from auth_store import TOKENS_FILE, FileTokenStorage
+from auth_store import FileTokenStorage
 
 MCP_URL = "https://mcp.mori.to"
 TOKEN_ENDPOINT = "https://mcp.mori.to/oauth/token"
@@ -251,11 +252,12 @@ def _run_callback_server() -> AuthorizationCodeResult:
     return AuthorizationCodeResult(code=result["code"], state=result.get("state"), iss=result.get("iss"))
 
 
-def build_oauth_provider(interactive: bool) -> OAuthClientProvider:
+def build_oauth_provider(interactive: bool, storage: FileTokenStorage | None = None) -> OAuthClientProvider:
     """OAuth プロバイダを構築する。
 
     interactive=True: ブラウザを開いてサインイン（--login 用）
     interactive=False: 保存済みトークンのみ使用。切れていたら AuthRequiredError
+    storage: トークンの置き場（省略時は tokens.json。--login は別の置き場でやり直す）
     """
     metadata = OAuthClientMetadata(
         redirect_uris=[f"http://localhost:{CALLBACK_PORT}{CALLBACK_PATH}"],
@@ -287,7 +289,7 @@ def build_oauth_provider(interactive: bool) -> OAuthClientProvider:
     return OAuthClientProvider(
         server_url=MCP_URL,
         client_metadata=metadata,
-        storage=FileTokenStorage(),
+        storage=storage or FileTokenStorage(),
         redirect_handler=redirect_handler,
         callback_handler=callback_handler,
     )
@@ -313,15 +315,16 @@ def _find_auth_error(exc: BaseException) -> AuthRequiredError | None:
 class MoriClient:
     """Mori MCP への接続と、ツール呼び出しの薄いラッパー。"""
 
-    def __init__(self, interactive: bool = False) -> None:
+    def __init__(self, interactive: bool = False, storage: FileTokenStorage | None = None) -> None:
         self._interactive = interactive
+        self._storage = storage
         self._stack: AsyncExitStack | None = None
         self.session: ClientSession | None = None
 
     async def __aenter__(self) -> "MoriClient":
         self._stack = AsyncExitStack()
         try:
-            auth = build_oauth_provider(self._interactive)
+            auth = build_oauth_provider(self._interactive, self._storage)
             http_client = httpx2.AsyncClient(
                 auth=auth,
                 follow_redirects=True,
@@ -709,12 +712,35 @@ def find_unsettled_dates(data_dir: str, start_date: date, end_date: date, settle
 
 
 async def do_login() -> int:
-    """ブラウザで OAuth 認証を行い、接続確認まで実施する。"""
-    async with MoriClient(interactive=True) as client:
-        tools = await client.session.list_tools()
-        names = [t.name for t in tools.tools]
-        print(f"認証成功。利用可能ツール: {', '.join(names)}")
-        print(f"トークン保存先: {TOKENS_FILE}")
+    """ブラウザで OAuth 認証を行い、接続確認まで実施する。
+
+    保存済みのクライアント登録とトークンは使わず、空の置き場（tokens.json.login-<pid>）で
+    登録からやり直す。サーバー側で無効になった登録を使い回すと、--login をやり直しても同じ登録で
+    認可に進んで失敗し続けるため（SDK は保存済みの登録があれば登録し直さない）。
+
+    動いている tokens.json には、新しいトークンを受け取るまで触らない。途中で失敗・中断しても、
+    プロセスごと落ちても（ターミナルを閉じた・電源断）、元の認証はそのまま残る。
+    新しいトークンを受け取った後なら、その後の接続確認で失敗しても置き換える
+    （認可をやり直させない。古い認証へ巻き戻さない）。
+    やり直すのは利用者が --login を実行した時だけで、定時実行は拒否されても登録を捨てない。
+    """
+    storage = FileTokenStorage()
+    for leftover in glob.glob(glob.escape(storage.path) + ".login-*"):
+        os.unlink(leftover)  # 前回の --login が途中で落ちた時の残り（実行ロック中なので他の実行のものではない）
+    staging = FileTokenStorage(f"{storage.path}.login-{os.getpid()}")
+    try:
+        async with MoriClient(interactive=True, storage=staging) as client:
+            tools = await client.session.list_tools()
+            names = [t.name for t in tools.tools]
+            print(f"認証成功。利用可能ツール: {', '.join(names)}")
+    finally:
+        # 例外や Ctrl-C で抜ける時もここを通る
+        if staging.has_tokens():
+            os.chmod(staging.path, 0o600)
+            os.replace(staging.path, storage.path)
+            print(f"トークン保存先: {storage.path}")
+        elif os.path.exists(staging.path):
+            os.unlink(staging.path)
     return 0
 
 

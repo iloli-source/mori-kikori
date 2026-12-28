@@ -3,6 +3,7 @@
 tokens.json
 tokens.json.tmp*
 tokens.json.corrupt
+tokens.json.login-*
 data/
 logs/*
 !logs/.gitkeep
