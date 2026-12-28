@@ -33,20 +33,33 @@ CATCHUP_LOCK_FILE="${MORI_CATCHUP_LOCK_FILE:-$SCRIPT_DIR/.catchup.lock}"
 
 mkdir -p "$LOG_DIR"
 
+log() {
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE"
+}
+
 notify() {
+  # 通知した事実はログにも残す（通知を見逃しても後から追える。osascript の無い環境でも残る）
+  log "notify: $1"
+  # MORI_NO_DESKTOP_NOTIFY=1 でデスクトップ通知を止められる（テスト用。ログの notify 行は残る）
+  [ "${MORI_NO_DESKTOP_NOTIFY:-0}" = "1" ] && return 0
   # macOS のみデスクトップ通知（osascript が無い環境では黙ってスキップ）
   command -v osascript >/dev/null 2>&1 || return 0
   osascript -e "display notification \"$1\" with title \"mori-kikori\"" 2>/dev/null || true
-}
-
-log() {
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE"
 }
 
 # 連続失敗カウンタを1つ進める（FAILS に現在の連続回数を残す）
 count_failure() {
   FAILS=$(( $(cat "$FAIL_COUNT_FILE" 2>/dev/null || echo 0) + 1 ))
   echo "$FAILS" > "$FAIL_COUNT_FILE"
+}
+
+# Python を起動できない（.venv が壊れている）。待っても直らないので、連続回数を待たずに通知する。
+# 例: Homebrew が Python の旧マイナー版を消すと、.venv/bin/python3 のリンク先が無くなる
+fail_python_broken() {
+  count_failure
+  log "=== Python を起動できません ($PYTHON_BIN, $1, consecutive=$FAILS) — .venv が壊れています。README のトラブルシューティングの手順で作り直してください ==="
+  notify "Python を起動できません（.venv が壊れています）。README の手順で .venv を作り直してください。"
+  exit 1
 }
 
 TODAY="$(date '+%F')"
@@ -67,13 +80,19 @@ if ! exec 8>>"$CATCHUP_LOCK_FILE"; then
   log "cannot open catchup lock file $CATCHUP_LOCK_FILE"
   exit 1
 fi
+if [ ! -x "$PYTHON_BIN" ]; then
+  fail_python_broken "実行ファイルがありません"
+fi
+# 実行ビットがあっても起動できない場合がある（リンク先の本体や共有ライブラリが消えた等）。
+# ロックの取り合いと取り違えないよう、ロックに使うモジュールを読み込めるかを先に確かめる
+"$PYTHON_BIN" -c 'import fcntl' >/dev/null 2>&1 || fail_python_broken "rc=$?"
 "$PYTHON_BIN" "$SCRIPT_DIR/runlock.py" 8
 LOCK_RC=$?
 if [ "$LOCK_RC" -eq "$SKIP_EXIT" ]; then
   log "another catchup in progress — skip"
   exit 0
 elif [ "$LOCK_RC" -ne 0 ]; then
-  # ロック確認自体ができない（.venv が壊れている等）。黙って止まらないよう失敗として数える
+  # ロック確認自体ができない（runlock.py が壊れている等）。黙って止まらないよう失敗として数える
   count_failure
   log "=== cannot take catchup lock (rc=$LOCK_RC, consecutive=$FAILS) ==="
   if [ "$FAILS" -ge "$NOTIFY_AFTER_FAILURES" ]; then

@@ -1,4 +1,5 @@
 .venv/
+.venv.broken*/
 tokens.json
 tokens.json.tmp*
 tokens.json.corrupt

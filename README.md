@@ -193,6 +193,11 @@ tail -3 logs/mori-cron.log         # 「END (exit=0)」で終わっていれば�
 
 ## トラブルシューティング
 
+- **「Python を起動できません」と記録される**（launchd 運用の macOS ではデスクトップ通知も出る）: `.venv/bin/python3` が起動できない状態。
+  Homebrew の Python で作った `.venv` は Homebrew 側の Python を指すリンクなので、Homebrew が
+  その版を消す（更新・掃除）と動かなくなる。`.venv` を作り直せば直る（`data/` と `tokens.json` は
+  そのまま使える）:
+  `mv .venv .venv.broken && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`
 - **「認証が失効しています」エラー**: 30 日以上実行されなかった等でリフレッシュトークンが失効。
   リポジトリ直下で `.venv/bin/python mori_fetch.py --login` を実行して再サインインする
 - **30 日を超えて止まっていた場合**: 再ログイン後、デフォルトのバックフィルは過去 30 日分しか
