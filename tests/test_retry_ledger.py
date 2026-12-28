@@ -9,7 +9,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import mori_fetch  # noqa: E402
-from retry_ledger import MAX_FAILED_DAYS, RetryLedger  # noqa: E402
+from retry_ledger import RetryLedger  # noqa: E402
 
 TODAY = date(2026, 9, 30)
 OLD_DAY = TODAY - timedelta(days=52)
@@ -25,57 +25,54 @@ def _write(data_dir, day: date, fetched_on: date, content: str = "本文") -> No
 
 class TestLedger:
     def test_failures_and_successes_survive_a_reload(self, tmp_path):
-        ledger = RetryLedger(str(tmp_path))
-        ledger.record_failure(OLD_DAY, TODAY)
-        ledger.save()
+        RetryLedger(str(tmp_path)).record_failure(OLD_DAY)
 
-        assert RetryLedger(str(tmp_path)).pending() == [OLD_DAY]
+        assert RetryLedger(str(tmp_path)).days() == [OLD_DAY]
 
-        again = RetryLedger(str(tmp_path))
-        again.record_success(OLD_DAY)
-        again.save()
+        RetryLedger(str(tmp_path)).record_success(OLD_DAY)
 
-        assert RetryLedger(str(tmp_path)).pending() == []
+        assert RetryLedger(str(tmp_path)).days() == []
         # 記録が空になったらファイルも残さない
-        assert not (tmp_path / ".retry-dates").exists()
-
-    def test_retries_within_the_same_day_count_once(self, tmp_path):
-        # 毎時の再試行で、数時間の障害のうちに上限へ達してしまわない
-        ledger = RetryLedger(str(tmp_path))
-        for _ in range(MAX_FAILED_DAYS * 3):
-            ledger.record_failure(OLD_DAY, TODAY)
-
-        assert ledger.pending() == [OLD_DAY]
-        assert ledger.given_up() == []
-
-    def test_day_is_given_up_after_failing_on_enough_separate_days(self, tmp_path):
-        ledger = RetryLedger(str(tmp_path))
-        for n in range(MAX_FAILED_DAYS):
-            ledger.record_failure(OLD_DAY, TODAY + timedelta(days=n))
-        ledger.save()
-
-        reloaded = RetryLedger(str(tmp_path))
-        assert reloaded.pending() == []
-        assert reloaded.given_up() == [OLD_DAY]
+        assert list(tmp_path.iterdir()) == []
 
     def test_nothing_is_written_when_nothing_changed(self, tmp_path):
-        ledger = RetryLedger(str(tmp_path / "data"))
-        ledger.record_success(OLD_DAY)
-        ledger.save()
+        RetryLedger(str(tmp_path / "data")).record_success(OLD_DAY)
 
         assert list(tmp_path.iterdir()) == []
 
     def test_unreadable_lines_are_ignored(self, tmp_path):
-        (tmp_path / ".retry-dates").write_text(f"garbage\n{OLD_DAY.isoformat()} 2 2026-09-29\n2026-13-99 1 x\n")
+        (tmp_path / ".retry-dates").write_text(f"garbage\n\n{OLD_DAY.isoformat()}\n2026-13-99\n")
 
-        assert RetryLedger(str(tmp_path)).pending() == [OLD_DAY]
+        assert RetryLedger(str(tmp_path)).days() == [OLD_DAY]
+
+    def test_file_that_is_not_valid_text_does_not_crash(self, tmp_path):
+        (tmp_path / ".retry-dates").write_bytes(b"\xff\xfe\x00broken\n" + OLD_DAY.isoformat().encode() + b"\n")
+
+        assert RetryLedger(str(tmp_path)).days() == [OLD_DAY]
 
     def test_save_creates_the_data_dir_if_the_first_run_failed_before_saving_anything(self, tmp_path):
-        ledger = RetryLedger(str(tmp_path / "data"))
-        ledger.record_failure(OLD_DAY, TODAY)
-        ledger.save()
+        RetryLedger(str(tmp_path / "data")).record_failure(OLD_DAY)
 
-        assert RetryLedger(str(tmp_path / "data")).pending() == [OLD_DAY]
+        assert RetryLedger(str(tmp_path / "data")).days() == [OLD_DAY]
+
+    def test_save_failure_is_a_warning_not_an_exception(self, tmp_path, capsys):
+        # 記録は補助。書けなくても取得そのものの結果（終了コード）を変えない
+        (tmp_path / ".retry-dates.tmp").mkdir()  # 一時ファイルを作れない状態
+
+        RetryLedger(str(tmp_path)).record_failure(OLD_DAY)
+
+        assert "保存できません" in capsys.readouterr().err
+
+    def test_record_is_written_atomically(self, tmp_path, monkeypatch):
+        # 書いている途中で落ちても、前の記録が半端に壊れない（tmp に書いてから置き換える）
+        RetryLedger(str(tmp_path)).record_failure(OLD_DAY)
+        replaced = []
+        real_replace = os.replace
+        monkeypatch.setattr(os, "replace", lambda src, dst: (replaced.append((src, dst)), real_replace(src, dst))[1])
+
+        RetryLedger(str(tmp_path)).record_failure(OLD_DAY - timedelta(days=1))
+
+        assert replaced == [(str(tmp_path / ".retry-dates.tmp"), str(tmp_path / ".retry-dates"))]
 
 
 class TestBackfillUsesLedger:
@@ -141,31 +138,87 @@ class TestBackfillUsesLedger:
 
         assert OLD_DAY not in fetched
 
-    def test_day_that_keeps_failing_for_days_stops_widening_the_range(self, tmp_path, run):
-        # 取れない日が1つあるだけで、広げた範囲の実行を毎時いつまでも繰り返さない
-        for n in range(1, 61):
-            _write(tmp_path, TODAY - timedelta(days=n), fetched_on=TODAY, content="確定")
-        hole = TODAY - timedelta(days=45)
-        os.unlink(os.path.join(str(tmp_path), f"{mori_fetch.FILE_PREFIX}{hole.isoformat()}.txt"))
-        run.state["fail"] = {hole}
+    def test_failure_is_remembered_even_if_the_run_dies_midway(self, tmp_path, run, monkeypatch):
+        # 反例: 古い日の取り直しに失敗した後、同じ実行の途中で落ちた（Ctrl-C・kill・電源断）。
+        # 最後にまとめて保存する作りだと、失敗の記録ごと消える
+        self._outage(tmp_path)
+        run.state["fail"] = {OLD_DAY}
+        real_sleep = mori_fetch.time.sleep
+        calls = {"n": 0}
 
-        for n in range(MAX_FAILED_DAYS):
-            run.state["today"] = TODAY + timedelta(days=n)
-            _, fetched = run([])
-            assert hole in fetched
-        run.state["today"] = TODAY + timedelta(days=MAX_FAILED_DAYS)
-        code, fetched = run([])
+        def die_after_a_while(sec):
+            calls["n"] += 1
+            if calls["n"] == 30:
+                raise KeyboardInterrupt
+            real_sleep(0)
 
-        assert hole not in fetched
+        monkeypatch.setattr(mori_fetch, "BACKFILL_DAY_INTERVAL_SEC", 0)
+        monkeypatch.setattr(mori_fetch.time, "sleep", die_after_a_while)
+        with pytest.raises(KeyboardInterrupt):
+            run(["--refetch-recent", "8"])
+
+        assert RetryLedger(str(tmp_path)).days() == [OLD_DAY]
+
+    def test_failure_is_remembered_when_the_run_stops_on_auth_expiry(self, tmp_path, run, monkeypatch):
+        self._outage(tmp_path)
+        run.state["fail"] = {OLD_DAY}
+        real_run = run
+
+        async def expire_later(target_day, data_dir, **kwargs):
+            if target_day == OLD_DAY:
+                return 1
+            if target_day > OLD_DAY + timedelta(days=5):
+                return mori_fetch.AUTH_EXIT
+            _write(tmp_path, target_day, fetched_on=TODAY, content="確定")
+            return 0
+
+        monkeypatch.setattr(mori_fetch, "DATA_DIR", str(tmp_path))
+        monkeypatch.setattr(mori_fetch, "_today_jst", lambda: TODAY)
+        monkeypatch.setattr(mori_fetch, "_refresh_or_exit", lambda: None)
+        monkeypatch.setattr(mori_fetch, "download_with_retry", expire_later)
+        monkeypatch.setattr(mori_fetch, "BACKFILL_DAY_INTERVAL_SEC", 0)
+        monkeypatch.setattr(sys, "argv", ["mori_fetch.py", "--refetch-recent", "8"])
+        with pytest.raises(SystemExit) as exc_info:
+            mori_fetch.main()
+
+        assert exc_info.value.code == mori_fetch.AUTH_EXIT
+        assert RetryLedger(str(tmp_path)).days() == [OLD_DAY]
+
+    def test_unwritable_record_does_not_change_the_exit_code(self, tmp_path, run):
+        self._outage(tmp_path)
+        (tmp_path / ".retry-dates.tmp").mkdir()
+        run.state["fail"] = {OLD_DAY}
+
+        code, fetched = run(["--refetch-recent", "8"])
+
+        # 失敗した日があるので 1。記録が書けないことを理由に、例外で落ちたり別のコードになったりしない
+        assert code == 1
+        assert fetched[-1] == TODAY - timedelta(days=1)
+
+    def test_single_day_fetch_clears_the_record(self, tmp_path, run):
+        # 失敗が残っている日を --date で個別に取れたら、もう再試行の対象にしない
+        _write(tmp_path, TODAY - timedelta(days=1), fetched_on=TODAY, content="確定")
+        RetryLedger(str(tmp_path)).record_failure(OLD_DAY)
+
+        code, _ = run(["--date", OLD_DAY.isoformat()])
+
         assert code == 0
-        assert RetryLedger(str(tmp_path)).given_up() == [hole]
+        assert RetryLedger(str(tmp_path)).days() == []
+
+    def test_failed_single_day_fetch_keeps_the_record(self, tmp_path, run):
+        RetryLedger(str(tmp_path)).record_failure(OLD_DAY)
+        run.state["fail"] = {OLD_DAY}
+
+        code, _ = run(["--date", OLD_DAY.isoformat()])
+
+        assert code == 1
+        assert RetryLedger(str(tmp_path)).days() == [OLD_DAY]
 
     def test_days_beyond_the_catchup_limit_are_not_carried_over(self, tmp_path, run):
         _write(tmp_path, TODAY - timedelta(days=1), fetched_on=TODAY, content="確定")
-        ledger = RetryLedger(str(tmp_path))
-        ledger.record_failure(TODAY - timedelta(days=mori_fetch.MAX_CATCHUP_DAYS + 5), TODAY - timedelta(days=1))
-        ledger.save()
+        too_old = TODAY - timedelta(days=mori_fetch.MAX_CATCHUP_DAYS + 5)
+        RetryLedger(str(tmp_path)).record_failure(too_old)
 
         _, fetched = run([])
 
-        assert TODAY - timedelta(days=mori_fetch.MAX_CATCHUP_DAYS + 5) not in fetched
+        assert too_old not in fetched

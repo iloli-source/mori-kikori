@@ -359,38 +359,24 @@ class TestRender:
 
 
 class TestRetryLedgerInStatus:
-    def test_days_waiting_for_a_retry_and_given_up_days_are_shown(self, repo):
-        from retry_ledger import MAX_FAILED_DAYS, RetryLedger
+    def test_days_waiting_for_a_retry_are_shown(self, repo):
+        from retry_ledger import RetryLedger
 
         _fill_settled(repo, days=60)
-        waiting, lost = TODAY - timedelta(days=52), TODAY - timedelta(days=45)
-        ledger = RetryLedger(str(repo / "data"))
-        ledger.record_failure(waiting, TODAY)
-        for n in range(MAX_FAILED_DAYS):
-            ledger.record_failure(lost, TODAY - timedelta(days=n))
-        ledger.save()
+        waiting = TODAY - timedelta(days=52)
+        RetryLedger(str(repo / "data")).record_failure(waiting)
 
         st = _collect(repo)
-        text = status_report.render(st)
 
         assert st.awaiting_refetch == [waiting]
-        assert st.given_up == [lost]
-        assert f"自動取得をやめた日: {lost.isoformat()}（1 日） ←" in text
-        assert "--date" in text
+        assert f"古い再取得待ち: {waiting.isoformat()}（1 日）" in status_report.render(st)
 
-    def test_given_up_hole_does_not_widen_the_window(self, repo):
-        from retry_ledger import MAX_FAILED_DAYS, RetryLedger
+    def test_status_does_not_touch_the_record(self, repo):
+        (repo / "data" / ".retry-dates").write_text("garbage\n")
 
-        _fill_settled(repo, days=60)
-        hole = TODAY - timedelta(days=45)
-        (repo / "data" / f"{PREFIX}{hole.isoformat()}.txt").unlink()
-        assert _collect(repo).window_start < TODAY - timedelta(days=30)
-        ledger = RetryLedger(str(repo / "data"))
-        for n in range(MAX_FAILED_DAYS):
-            ledger.record_failure(hole, TODAY - timedelta(days=n))
-        ledger.save()
+        _collect(repo)
 
-        assert _collect(repo).window_start == TODAY - timedelta(days=30)
+        assert (repo / "data" / ".retry-dates").read_text() == "garbage\n"
 
     def test_stale_success_is_flagged(self, repo):
         (repo / "logs" / ".last-success-date").write_text((TODAY - timedelta(days=10)).isoformat())

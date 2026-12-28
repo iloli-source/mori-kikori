@@ -18,7 +18,7 @@ from collections.abc import Callable
 from datetime import date, datetime, timedelta
 
 import mori_fetch
-from retry_ledger import MAX_FAILED_DAYS, RetryLedger
+from retry_ledger import RetryLedger
 
 LAUNCHD_LABEL = "com.iloli.mori-kikori"
 # 日付を並べる時、これを超えたら件数に丸める（1画面に収めるため）
@@ -59,7 +59,6 @@ class Status:
     missing: list[date]
     routine_refetch: list[date]  # 直近分の定期的な取り直し（正常）
     awaiting_refetch: list[date]  # それより古い、確定前に取ったきりの日（失敗して再試行待ちの日を含む）
-    given_up: list[date]  # 何日も失敗し続け、自動では取りに行かなくなった日
     refetch_warning: bool  # 再取得の日数の設定が不正
     refetch_days: int
     refetch_note: str
@@ -187,7 +186,7 @@ def collect(
     # 範囲と対象日は、次の定時実行（範囲指定なしのバックフィル）と同じ決め方にする
     window_end = today - timedelta(days=1)  # 当日は記録が未確定なので対象外
     ledger = RetryLedger(data_dir)
-    window_start = mori_fetch.default_backfill_start(data_dir, today, refetch_days, ledger.given_up())
+    window_start = mori_fetch.default_backfill_start(data_dir, today, refetch_days)
     missing, refetch = mori_fetch.plan_backfill(data_dir, window_start, window_end, refetch_days)
     refetch = sorted(set(refetch) | set(mori_fetch.carried_over_retries(ledger, today, window_start)))
     recent = {window_end - timedelta(days=n) for n in range(refetch_days)}
@@ -226,7 +225,6 @@ def collect(
         missing=missing,
         routine_refetch=[d for d in refetch if d in recent],
         awaiting_refetch=[d for d in refetch if d not in recent],
-        given_up=ledger.given_up(),
         refetch_warning=refetch_warning,
         refetch_days=refetch_days,
         refetch_note=refetch_note or "",
@@ -303,12 +301,6 @@ def render(st: Status) -> str:
     awaiting = _dates(st.awaiting_refetch)
     if st.awaiting_refetch:
         awaiting += "（確定前に取ったきり、または取り直しに失敗した日。次のバックフィルで取り直します）"
-    given_up = "なし"
-    if st.given_up:
-        given_up = (
-            f"{_dates(st.given_up)} ← {MAX_FAILED_DAYS} 日続けて失敗したので自動では取りに行きません。"
-            "原因を logs/mori-cron.log で確かめ、.venv/bin/python mori_fetch.py --date YYYY-MM-DD で個別に取得してください"
-        )
     refetch_days = f"{st.refetch_days} 日（{st.refetch_note}）" + (" ← 設定を直してください" if st.refetch_warning else "")
 
     rows: list[tuple[str, str | None]] = [
@@ -323,7 +315,6 @@ def render(st: Status) -> str:
         ("取得済み", f"実データ {st.days_with_data} 日 / 録音なし {st.days_empty} 日"),
         ("未取得", _dates(st.missing)),
         ("古い再取得待ち", awaiting),
-        ("自動取得をやめた日", given_up),
         ("直近分の定期取り直し", f"{len(st.routine_refetch)} 日（正常。文字起こしが遅れて確定するため、直近 {st.refetch_days} 日は毎日取り直します）"),
         ("再取得の日数", refetch_days),
         ("環境", None),
