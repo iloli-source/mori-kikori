@@ -13,11 +13,14 @@ Fetches your conversation transcripts every day via the official Mori MCP server
 
 ```bash
 git clone https://github.com/iloli-source/mori-kikori.git && cd mori-kikori
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt   # Python 3.11 以上
+uv venv --python 3.14 --managed-python .venv && uv pip install --python .venv/bin/python -r requirements.txt
 .venv/bin/python mori_fetch.py --login        # 初回のみ: ブラウザで mori にサインイン
 .venv/bin/python mori_fetch.py --days-ago 1   # 昨日の分を取得 → data/mori_transcript_YYYY-MM-DD.txt
 ./install_launchd.sh                          # macOS: 毎日自動で取得（Linux は「スケジュール実行」の cron）
 ```
+
+2行目は [uv](https://docs.astral.sh/uv/) を使う形（無ければ `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`。
+違いは「セットアップ」を参照）。
 
 動いているかは、いつでも次の1コマンドで確かめられる（通信しない。取得の実行中でも見られる）:
 
@@ -29,17 +32,18 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt   # Python 3.
 
 前提:
 
-- **Python 3.11 以上**（`BaseExceptionGroup` を使用しているため。`python3 --version` で確認。
-  macOS 付属の `/usr/bin/python3` は古いことが多いので、満たさない場合は `brew install python` 等で導入する）
+- **Python 3.11 以上**（`BaseExceptionGroup` を使用しているため）。下の手順どおり uv に用意させれば、
+  手元に入っている Python の版は気にしなくてよい
 - 初回認証にはブラウザが必要（OAuth のリダイレクトを `localhost:8976` で受けるため、**同じマシンのブラウザ**でサインインする）。ヘッドレスサーバーに入れる場合は手元のPCから `ssh -L 8976:localhost:8976 <server>` でポートフォワードした上で `--login` を実行し、表示されるURLを手元のブラウザで開く
 
 ```bash
 git clone https://github.com/iloli-source/mori-kikori.git
 cd mori-kikori          # 以降のコマンドはすべてリポジトリ直下で実行する
 
-python3 -c 'import sys; assert sys.version_info >= (3, 11), f"Python 3.11+ が必要: {sys.version}"'
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+# Python の用意（推奨: uv が管理する Python で .venv を作る）
+uv python install 3.14
+uv venv --python 3.14 --managed-python .venv
+uv pip install --python .venv/bin/python -r requirements.txt
 
 # 初回のみ: ブラウザで mori にサインイン
 .venv/bin/python mori_fetch.py --login
@@ -48,6 +52,21 @@ python3 -m venv .venv
 .venv/bin/python mori_fetch.py --days-ago 1
 ls -la data/            # mori_transcript_YYYY-MM-DD.txt ができていれば成功
 ```
+
+**なぜ uv の Python か**: 毎日無人で動かす道具なので、`.venv` が指す Python の実体が勝手に消えないことが
+大事になる。uv が入れる Python は `~/.local/share/uv/python/` に置かれ、自分で消すまで残る。
+一方、Homebrew の Python で作った `.venv` は Homebrew 側の実体を指すリンクで、`brew upgrade` や
+掃除でその版が消えると、ある日突然「Python を起動できません」で止まる（気づくまで取得が止まる）。
+
+uv を使わない場合は従来どおりでも動く（Homebrew の Python を使うなら、上の点に注意）:
+
+```bash
+python3 -c 'import sys; assert sys.version_info >= (3, 11), f"Python 3.11+ が必要: {sys.version}"'
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+`.venv` が何を指しているかは `readlink -f .venv/bin/python3`（macOS は `python3 -c 'import os; print(os.path.realpath(".venv/bin/python3"))'`）で確かめられる。
 
 昨日録音がなかった場合は 0 バイトのスキップマークが作られ、終了コード `2` で終わる（これも正常。
 中身が入るのは録音があった日だけ）。
@@ -255,8 +274,9 @@ mori-kikori の状態（2026-08-22）
 - **「Python を起動できません」と記録される**（launchd 運用の macOS ではデスクトップ通知も出る）: `.venv/bin/python3` が起動できない状態。
   Homebrew の Python で作った `.venv` は Homebrew 側の Python を指すリンクなので、Homebrew が
   その版を消す（更新・掃除）と動かなくなる。`.venv` を作り直せば直る（`data/` と `tokens.json` は
-  そのまま使える）:
-  `mv .venv .venv.broken && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`
+  そのまま使える）。また消えないよう、uv が管理する Python で作り直すのを勧める:
+  `mv .venv .venv.broken && uv python install 3.14 && uv venv --python 3.14 --managed-python .venv && uv pip install --python .venv/bin/python -r requirements.txt`
+  （uv を使わない場合: `mv .venv .venv.broken && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`）
 - **「認証が失効しています」エラー**（終了コード `77`）: 30 日以上実行されなかった等でリフレッシュトークンが失効。
   リポジトリ直下で `.venv/bin/python mori_fetch.py --login` を実行して再サインインする
   （`--login` は保存済みのクライアント登録も捨てて登録からやり直すので、登録側が無効になっていた場合も
