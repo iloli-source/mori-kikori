@@ -360,6 +360,15 @@ def test_a_different_cause_is_notified_even_on_the_same_day(repo):
     assert "--login" in notes[1]
 
 
+def test_alternating_causes_do_not_renotify_the_same_cause(repo):
+    # 本当に失効している状態で通信も不安定だと、認証失効と一時障害が交互に返る
+    for _ in range(3):
+        _catchup(repo, 1)  # 3回目で「連続失敗」を通知
+    for code in (AUTH_EXIT, 1, AUTH_EXIT, 1, AUTH_EXIT):
+        _catchup(repo, code)
+    assert len(_notifications(repo)) == 2
+
+
 def test_still_broken_on_the_next_day_is_notified_again(repo):
     _catchup(repo, AUTH_EXIT)
     marker = repo / "logs" / ".last-notified"
@@ -367,6 +376,21 @@ def test_still_broken_on_the_next_day_is_notified_again(repo):
     marker.write_text(f"2000-01-01 {reason}")  # きのう以前に通知済みの状態
     _catchup(repo, AUTH_EXIT)
     assert len(_notifications(repo)) == 2
+
+
+def test_broken_lock_helper_is_notified_once_per_day(repo):
+    (repo / "runlock.py").write_text("raise SystemExit(1)\n")
+    for _ in range(5):
+        _run(repo, "run_mori_catchup.sh")
+    assert len(_notifications(repo)) == 1
+
+
+def test_skipped_run_is_not_a_recovery(repo):
+    # 他が実行中で何もしなかった（75）だけでは、直ったことにならない
+    _catchup(repo, AUTH_EXIT)
+    _catchup(repo, SKIP_EXIT)
+    assert len(_notifications(repo)) == 1
+    assert (repo / "logs" / ".last-notified").exists()
 
 
 def test_broken_python_is_notified_once_per_day(repo):

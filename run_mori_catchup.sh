@@ -25,7 +25,7 @@ LOG_DIR="$SCRIPT_DIR/logs"
 LOG_FILE="$LOG_DIR/mori-catchup.log"
 STAMP_FILE="$LOG_DIR/.last-success-date"
 FAIL_COUNT_FILE="$LOG_DIR/.consecutive-failures"
-# 最後に通知した「日付 原因」。同じ日・同じ原因の通知を繰り返さないために使う
+# 通知済みの「日付 原因」を1行ずつ記録する。同じ日・同じ原因の通知を繰り返さないために使う
 NOTIFIED_FILE="$LOG_DIR/.last-notified"
 NOTIFY_AFTER_FAILURES=3
 PYTHON_BIN="$SCRIPT_DIR/.venv/bin/python3"
@@ -55,14 +55,16 @@ notify() {
 
 # 同じ日・同じ原因の通知は1回だけ出す（launchd は毎時発火するので、そのままだと直るまで毎時鳴る。
 # 鳴り続ける通知は無視されるようになり、別の原因の通知まで埋もれる）。
-# 原因が変わった時と、日付が変わってまだ直っていない時は改めて出す。
+# その日まだ通知していない原因の時と、日付が変わってまだ直っていない時は改めて出す。
+# 通知済みの原因はすべて覚えておく（直近の1件だけだと、原因が交互に変わる時に毎時鳴る状態へ戻る）。
+# 復旧時にファイルごと消すので、増えるのは直らない間の「日数 × 原因の種類」行だけ。
 # $1 = 原因の名前（空白を含めない）, $2 = 通知文
 notify_once() {
-  if [ "$(cat "$NOTIFIED_FILE" 2>/dev/null)" = "$TODAY $1" ]; then
+  if grep -qxF -- "$TODAY $1" "$NOTIFIED_FILE" 2>/dev/null; then
     log "notify suppressed (already notified today: $1)"
     return 0
   fi
-  echo "$TODAY $1" > "$NOTIFIED_FILE"
+  echo "$TODAY $1" >> "$NOTIFIED_FILE"
   notify "$2"
 }
 
