@@ -1,4 +1,4 @@
-"""--login の登録やり直し: 開始時に退避して捨て、失敗したら戻す。"""
+"""--login の登録やり直し: 別の置き場でログインし、成功した時だけ tokens.json を置き換える。"""
 
 import asyncio
 import json
@@ -180,6 +180,47 @@ class TestStoragePlumbing:
         provider = mori_fetch.build_oauth_provider(interactive=True, storage=storage)
 
         assert provider.context.storage is storage
+
+    def test_real_client_passes_its_storage_down_to_the_provider(self, tmp_path, monkeypatch):
+        # 実物の MoriClient に入って確かめる（ここが切れると、--login が動いている tokens.json を直接使う）
+        from contextlib import asynccontextmanager
+
+        storage = FileTokenStorage(str(tmp_path / "tokens.json.login-1"))
+        received = []
+        real_build = mori_fetch.build_oauth_provider
+
+        def spy(interactive, storage=None):
+            received.append((interactive, storage))
+            return real_build(interactive, storage)
+
+        @asynccontextmanager
+        async def fake_transport(url, http_client=None):
+            yield object(), object()
+
+        class FakeSession:
+            def __init__(self, read, write):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                pass
+
+            async def initialize(self):
+                pass
+
+        monkeypatch.setattr(mori_fetch, "build_oauth_provider", spy)
+        monkeypatch.setattr(mori_fetch, "streamable_http_client", fake_transport)
+        monkeypatch.setattr(mori_fetch, "ClientSession", FakeSession)
+
+        async def enter():
+            async with mori_fetch.MoriClient(interactive=True, storage=storage):
+                pass
+
+        asyncio.run(enter())
+
+        assert received == [(True, storage)]
 
     def test_provider_defaults_to_the_live_store(self, token_path):
         provider = mori_fetch.build_oauth_provider(interactive=False)

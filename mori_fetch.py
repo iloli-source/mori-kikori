@@ -9,6 +9,7 @@ mcp SDK はトークン有効期限をプロセス内にしか保持せず、再
 使い方（リポジトリ直下で実行）:
     .venv/bin/python mori_fetch.py --login          # 初回認証（ブラウザが開く）
     .venv/bin/python mori_fetch.py --list-tools     # MCP ツール一覧とスキーマを表示
+    .venv/bin/python mori_fetch.py --status         # 動いているかを1画面で表示（通信なし）
     .venv/bin/python mori_fetch.py --date 2026-08-21
     .venv/bin/python mori_fetch.py --days-ago 1     # 前日分のみ
     .venv/bin/python mori_fetch.py                  # 未取得日を自動バックフィル
@@ -49,6 +50,7 @@ from mcp.shared.auth import AuthorizationCodeResult, OAuthClientMetadata, OAuthT
 
 import runlock
 from auth_store import FileTokenStorage
+from retry_ledger import RetryLedger
 
 MCP_URL = "https://mcp.mori.to"
 TOKEN_ENDPOINT = "https://mcp.mori.to/oauth/token"
@@ -66,6 +68,12 @@ BACKFILL_DAY_INTERVAL_SEC = 7
 LIST_PAGE_SIZE = 50
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
+LOGS_DIR = os.path.join(os.path.dirname(__file__), "logs")
+# 直近何日を取得済みでも再取得するかの既定（run_mori_daily.sh の REFETCH_DAYS と同じ値・同じ環境変数）
+DEFAULT_REFETCH_DAYS = 8
+# 範囲指定なしのバックフィルが見る日数と、長く止まっていた後に自動で遡る上限
+DEFAULT_DAYS_BACK = 30
+MAX_CATCHUP_DAYS = 180
 FILE_PREFIX = "mori_transcript_"
 
 LOGIN_HINT = "認証が失効しています。リポジトリ直下で `.venv/bin/python mori_fetch.py --login` を実行してください。"
@@ -733,6 +741,76 @@ async def _download_confirming_auth(target_day: date, data_dir: str, tally: RunT
     return rc
 
 
+def saved_days(data_dir: str, before: date) -> list[date]:
+    """data/ に保存済み（空マークを含む）の日付のうち、before より前のものを古い順に返す。"""
+    try:
+        names = os.listdir(data_dir)
+    except OSError:
+        return []
+    days = []
+    for name in names:
+        if not (name.startswith(FILE_PREFIX) and name.endswith(".txt")):
+            continue
+        try:
+            day = date.fromisoformat(name[len(FILE_PREFIX) : -len(".txt")])
+        except ValueError:
+            continue  # 日付として読めない名前は対象外
+        if day < before:
+            days.append(day)
+    return sorted(days)
+
+
+def default_backfill_start(data_dir: str, today: date, refetch_days: int) -> date:
+    """範囲指定なしのバックフィルの開始日。
+
+    ふだんは直近 DEFAULT_DAYS_BACK 日。それより前に未取得の日が残っている時（長く止まっていた、
+    回収の途中で失敗した日がある等）は、いちばん古い未取得の日から、確定前に取った分を取り直す
+    日数ぶん遡った所まで広げる。
+
+    - 見るのは「最新ファイルの日付」ではなく「残っている穴」。最新の日が1つ保存されただけで
+      回収をやめてしまうと、回収中に失敗した日や、先に単日実行した時の古い穴が黙って捨てられる
+    - 最初に保存した日より前へは遡らない（使い始める前の日を取りに行かない）
+    - 遡るのは MAX_CATCHUP_DAYS 日まで。data/ が空の時は広げない（初回に大量取得しない）
+    """
+    default_start = today - timedelta(days=DEFAULT_DAYS_BACK)
+    saved = saved_days(data_dir, before=today)
+    if not saved:
+        return default_start
+    oldest_allowed = max(saved[0], today - timedelta(days=MAX_CATCHUP_DAYS))
+    if oldest_allowed >= default_start:
+        return default_start
+    missing = find_missing_dates(data_dir, oldest_allowed, today - timedelta(days=1))
+    if not missing:
+        return default_start
+    return min(default_start, max(missing[0] - timedelta(days=refetch_days), oldest_allowed))
+
+
+def carried_over_retries(ledger: RetryLedger, today: date, end: date) -> list[date]:
+    """前の実行で失敗したまま残っている日（遡る上限より前の日と、end より後の日は除く）。
+
+    多くは plan_backfill も拾う（未取得・直近・確定前の日）。ここでしか拾えないのは、
+    ファイルはあるのに取り直しに失敗した日（長く止まっていた後の回収の途中など）。
+    """
+    oldest = today - timedelta(days=MAX_CATCHUP_DAYS)
+    return [d for d in ledger.days() if oldest <= d <= end]
+
+
+def plan_backfill(data_dir: str, start: date, end: date, refetch_days: int) -> tuple[list[date], list[date]]:
+    """バックフィルの対象日を (未取得の日, 取得済みだが取り直す日) で返す。
+
+    mori は文字起こし完了まで最大7日かかることがあるため、直近 refetch_days 日は取得済みでも
+    再取得して、遅れて確定した発話を取り込む。加えて、確定前に取得したまま直近の窓から外れた日
+    （長い電源断・認証失効の後など）も拾う。refetch_days が 0 なら取り直しはしない。
+    """
+    missing = find_missing_dates(data_dir, start, end)
+    refetch: list[date] = []
+    if refetch_days > 0:
+        recent = [end - timedelta(days=n) for n in range(refetch_days) if end - timedelta(days=n) >= start]
+        unsettled = find_unsettled_dates(data_dir, start, end, refetch_days)
+        refetch = sorted(d for d in set(recent) | set(unsettled) if d not in missing)
+    return missing, refetch
+
+
 def find_missing_dates(data_dir: str, start_date: date, end_date: date) -> list[date]:
     """指定範囲内で、まだダウンロードされていない日付を返す。"""
     missing = []
@@ -781,8 +859,9 @@ async def do_login() -> int:
 
     動いている tokens.json には、新しいトークンを受け取るまで触らない。途中で失敗・中断しても、
     プロセスごと落ちても（ターミナルを閉じた・電源断）、元の認証はそのまま残る。
-    新しいトークンを受け取った後なら、その後の接続確認で失敗しても置き換える
-    （認可をやり直させない。古い認証へ巻き戻さない）。
+    新しいトークンを受け取った後なら、その後の接続確認で失敗しても（例外・Ctrl-C）置き換える
+    （認可をやり直させない。古い認証へ巻き戻さない）。受け取った直後にプロセスごと落ちた時は
+    置き換えまで届かないが、その場合も元の認証は残り、--login をもう一度実行すれば済む。
     やり直すのは利用者が --login を実行した時だけで、定時実行は拒否されても登録を捨てない。
     """
     storage = FileTokenStorage()
@@ -799,6 +878,7 @@ async def do_login() -> int:
         if staging.has_tokens():
             os.chmod(staging.path, 0o600)
             os.replace(staging.path, storage.path)
+            storage._sync_dir()  # 置き換え直後に電源が落ちても、古い認証へ戻らないように
             print(f"トークン保存先: {storage.path}")
         elif os.path.exists(staging.path):
             os.unlink(staging.path)
@@ -862,6 +942,7 @@ def main() -> None:
     )
     parser.add_argument("--login", action="store_true", help="初回 OAuth 認証（ブラウザが開く）")
     parser.add_argument("--list-tools", action="store_true", help="MCP ツール一覧とスキーマを表示")
+    parser.add_argument("--status", action="store_true", help="動いているかを1画面で表示（通信なし・他の実行中でも見られる）")
     parser.add_argument("--date", type=str, help="取得する日付 (YYYY-MM-DD)")
     parser.add_argument("--days-ago", type=int, help="何日前のデータを取得するか (0=今日, 1=昨日)")
     parser.add_argument("--start-date", type=str, help="バックフィル開始日 (YYYY-MM-DD)")
@@ -884,6 +965,13 @@ def main() -> None:
         or args.days_back is not None
         or args.refetch_recent != 0
     )
+    if args.status:
+        if args.login or args.list_tools or single_day_opts or backfill_opts:
+            print("エラー: --status は他のオプションと併用できません。", file=sys.stderr)
+            sys.exit(1)
+        # 表示だけなので、実行ロックの外で行う（長いバックフィルの最中でも見られる。トークンにも触れない）
+        _print_status()
+        sys.exit(0)
     if args.login and args.list_tools:
         print("エラー: --login と --list-tools は併用できません。", file=sys.stderr)
         sys.exit(1)
@@ -923,6 +1011,48 @@ def main() -> None:
         sys.exit(runlock.SKIP_EXIT)
 
 
+def _refetch_days_from_env() -> tuple[int | None, str | None, bool]:
+    """環境変数で指定された再取得の日数・その説明・不正な値か（--status の表示用）。未指定なら (None, None, False)。"""
+    raw = os.environ.get("MORI_REFETCH_DAYS")
+    if not raw:  # 空文字はシェル側（${MORI_REFETCH_DAYS:-8}）でも未指定として扱われる
+        return None, None, False
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        return DEFAULT_REFETCH_DAYS, (
+            f"MORI_REFETCH_DAYS={raw!r} は不正な値です。このままでは定時実行が失敗します。"
+            f"ここでは既定の {DEFAULT_REFETCH_DAYS} 日で表示しています"
+        ), True
+    return value, "環境変数 MORI_REFETCH_DAYS", False
+
+
+def _print_status() -> None:
+    # status_report は mori_fetch を読み込むので、循環を避けて使う時に読み込む
+    import status_report
+
+    refetch_days, refetch_note, refetch_warning = _refetch_days_from_env()
+    status = status_report.collect(
+        data_dir=DATA_DIR,
+        logs_dir=LOGS_DIR,
+        tokens_path=FileTokenStorage().path,
+        today=_today_jst(),
+        refetch_days=refetch_days,
+        refetch_note=refetch_note,
+        refetch_warning=refetch_warning,
+    )
+    print(status_report.render(status))
+
+
+def _download_one_day(target: date) -> int:
+    """単日実行（--date / --days-ago）。取れた日は、失敗の記録からも消す。"""
+    rc = asyncio.run(download_with_retry(target, DATA_DIR))
+    if rc in (0, 2):
+        RetryLedger(DATA_DIR).record_success(target)
+    return rc
+
+
 def _run(args: argparse.Namespace) -> None:
     """引数検証済みの本処理（実行ロック保持中に呼ばれる）。"""
     if args.login:
@@ -960,7 +1090,7 @@ def _run(args: argparse.Namespace) -> None:
             print("エラー: 日付は YYYY-MM-DD 形式で指定してください。", file=sys.stderr)
             sys.exit(1)
         _refresh_or_exit()
-        sys.exit(asyncio.run(download_with_retry(target, DATA_DIR)))
+        sys.exit(_download_one_day(target))
 
     if args.days_ago is not None:
         if args.days_ago < 0:
@@ -968,16 +1098,24 @@ def _run(args: argparse.Namespace) -> None:
             sys.exit(1)
         target = today - timedelta(days=args.days_ago)
         _refresh_or_exit()
-        sys.exit(asyncio.run(download_with_retry(target, DATA_DIR)))
+        sys.exit(_download_one_day(target))
 
     # デフォルト: 未取得日の自動バックフィル（当日は対象外 — 記録が確定していないため）
-    days_back = args.days_back if args.days_back is not None else 30
+    days_back = args.days_back if args.days_back is not None else DEFAULT_DAYS_BACK
     try:
         start = date.fromisoformat(args.start_date) if args.start_date is not None else today - timedelta(days=days_back)
         end = date.fromisoformat(args.end_date) if args.end_date is not None else today - timedelta(days=1)
     except ValueError:
         print("エラー: 日付は YYYY-MM-DD 形式で指定してください。", file=sys.stderr)
         sys.exit(1)
+    ledger = RetryLedger(DATA_DIR)
+    is_default_range = args.start_date is None and args.days_back is None and args.end_date is None
+    if is_default_range:
+        # 範囲を何も指定していない時だけ、古い穴の回収に広げる（指定した時は指定どおりの範囲だけを見る）
+        widened = default_backfill_start(DATA_DIR, today, args.refetch_recent)
+        if widened < start:
+            print(f"{DEFAULT_DAYS_BACK} 日より前に未取得の日があるため、{widened} まで遡って回収します。")
+            start = widened
     if end >= today:
         print(
             f"エラー: --end-date に当日以降 ({end}) は指定できません。"
@@ -989,17 +1127,10 @@ def _run(args: argparse.Namespace) -> None:
         print(f"エラー: 開始日 {start} が終了日 {end} より後です。範囲を確認してください。", file=sys.stderr)
         sys.exit(1)
 
-    missing = find_missing_dates(DATA_DIR, start, end)
-
-    # mori は文字起こし完了まで最大7日かかることがあるため、直近N日は
-    # 取得済みでも再取得して遅れて確定した発話を取り込む（--refetch-recent）。
-    # 加えて、確定前に取得したまま直近N日の窓から外れた日（長い電源断・認証失効の後など）も拾う
-    refetch: list[date] = []
-    if args.refetch_recent > 0:
-        recent = [end - timedelta(days=n) for n in range(args.refetch_recent) if end - timedelta(days=n) >= start]
-        unsettled = find_unsettled_dates(DATA_DIR, start, end, args.refetch_recent)
-        refetch = sorted(d for d in set(recent) | set(unsettled) if d not in missing)
-
+    missing, refetch = plan_backfill(DATA_DIR, start, end, args.refetch_recent)
+    # 前の実行で失敗したまま残っている日も、範囲指定なしの実行では取りに行く
+    carried = carried_over_retries(ledger, today, end) if is_default_range else []
+    refetch = sorted((set(refetch) | set(carried)) - set(missing))
     targets = sorted(set(missing) | set(refetch))
     if not targets:
         print(f"{start} から {end} までの全日付が処理済みです（空マーク含む）。")
@@ -1023,6 +1154,9 @@ def _run(args: argparse.Namespace) -> None:
             sys.exit(AUTH_EXIT)
         if rc == 1:
             failed.append(target)
+            ledger.record_failure(target)
+        else:
+            ledger.record_success(target)
         if i < len(targets):
             time.sleep(BACKFILL_DAY_INTERVAL_SEC)
 
