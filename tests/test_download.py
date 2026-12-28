@@ -241,3 +241,101 @@ class TestNonDictSessionEntries:
 
         assert rc == 1
         assert not _out(tmp_path).exists()
+
+
+class TestAuthExitCode:
+    """認証にユーザー操作が要る失敗は、一時障害(1)と区別して 77 で伝える。"""
+
+    def test_auth_error_returns_77_and_leaves_no_file(self, tmp_path, stubbed):
+        stubbed(StubClient(list_response={"sessions": [SESSION]}, fetch_error=mori_fetch.AuthRequiredError("expired")))
+
+        rc = asyncio.run(download_single_date(DAY, str(tmp_path)))
+
+        assert rc == mori_fetch.AUTH_EXIT == 77
+        assert not _out(tmp_path).exists()
+
+    def test_auth_error_inside_exception_group_returns_77(self, tmp_path, stubbed):
+        group = BaseExceptionGroup("tg", [mori_fetch.AuthRequiredError("expired")])
+        stubbed(StubClient(list_response={"sessions": [SESSION]}, fetch_error=group))
+
+        rc = asyncio.run(download_single_date(DAY, str(tmp_path)))
+
+        assert rc == 77
+
+    def test_auth_error_is_not_retried(self, tmp_path, stubbed):
+        # 待っても直らないので、一時障害用のバックオフ再試行に入れない
+        from mori_fetch import download_with_retry
+
+        calls = {"n": 0}
+
+        class AlwaysExpired(StubClient):
+            async def call_tool_json(self, name, args):
+                calls["n"] += 1
+                raise mori_fetch.AuthRequiredError("expired")
+
+        stubbed(AlwaysExpired())
+
+        rc = asyncio.run(download_with_retry(DAY, str(tmp_path), wait_sec=0))
+
+        assert rc == 77
+        assert calls["n"] == 1
+
+
+class TestBackfillStopsOnAuthError:
+    def _run_main(self, monkeypatch, tmp_path, argv, results):
+        import sys as _sys
+        from datetime import timedelta
+
+        today = date(2026, 9, 1)
+        seen = []
+
+        async def fake_download(target_day, data_dir, **kw):
+            seen.append(target_day)
+            return results[len(seen) - 1]
+
+        monkeypatch.setattr(mori_fetch, "DATA_DIR", str(tmp_path))
+        monkeypatch.setattr(mori_fetch, "_today_jst", lambda: today)
+        monkeypatch.setattr(mori_fetch, "_refresh_or_exit", lambda: None)
+        monkeypatch.setattr(mori_fetch, "download_with_retry", fake_download)
+        monkeypatch.setattr(mori_fetch, "BACKFILL_DAY_INTERVAL_SEC", 0)
+        monkeypatch.setattr(_sys, "argv", ["mori_fetch.py", *argv])
+        with pytest.raises(SystemExit) as exc_info:
+            mori_fetch.main()
+        return exc_info.value.code, seen, today - timedelta(days=3)
+
+    def test_backfill_exits_77_and_skips_remaining_days(self, monkeypatch, tmp_path):
+        code, seen, first = self._run_main(monkeypatch, tmp_path, ["--days-back", "3"], [77, 0, 0])
+
+        assert code == 77
+        assert seen == [first]
+
+    def test_backfill_with_only_transient_failures_still_exits_1(self, monkeypatch, tmp_path):
+        code, seen, _ = self._run_main(monkeypatch, tmp_path, ["--days-back", "3"], [1, 0, 0])
+
+        assert code == 1
+        assert len(seen) == 3
+
+
+class TestRefreshOrExit:
+    def test_auth_required_at_startup_exits_77(self, monkeypatch):
+        async def expired():
+            raise mori_fetch.AuthRequiredError("expired")
+
+        monkeypatch.setattr(mori_fetch, "ensure_fresh_token", expired)
+
+        with pytest.raises(SystemExit) as exc_info:
+            mori_fetch._refresh_or_exit()
+
+        assert exc_info.value.code == 77
+
+    def test_transient_failure_at_startup_exits_1(self, monkeypatch):
+        async def down():
+            raise RuntimeError("down")
+
+        monkeypatch.setattr(mori_fetch, "ensure_fresh_token", down)
+        monkeypatch.setattr(mori_fetch, "TRANSIENT_RETRY_WAIT_SEC", 0)
+
+        with pytest.raises(SystemExit) as exc_info:
+            mori_fetch._refresh_or_exit()
+
+        assert exc_info.value.code == 1

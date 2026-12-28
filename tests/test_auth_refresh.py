@@ -82,6 +82,28 @@ class TestEnsureFreshToken:
         with pytest.raises(AuthRequiredError):
             asyncio.run(ensure_fresh_token(storage=storage, transport=transport))
 
+    @pytest.mark.parametrize("error,label", [("invalid_client", "クライアント登録"), ("invalid_grant", "リフレッシュトークン")])
+    def test_rejection_reason_is_distinguished(self, tmp_path, error, label):
+        # invalid_client（登録が拒否）と invalid_grant（トークンが無効）は直し方の見立てが違うので言い分ける
+        storage = _seed_storage(tmp_path)
+        transport, _ = _transport(400, {"error": error})
+
+        with pytest.raises(AuthRequiredError) as exc_info:
+            asyncio.run(ensure_fresh_token(storage=storage, transport=transport))
+
+        assert exc_info.value.reason == error
+        assert label in str(exc_info.value)
+        assert mori_fetch.LOGIN_HINT in str(exc_info.value)
+
+    def test_rejection_without_json_body_still_raises_auth_required(self, tmp_path):
+        storage = _seed_storage(tmp_path)
+        transport, _ = _transport(401, "unauthorized")
+
+        with pytest.raises(AuthRequiredError) as exc_info:
+            asyncio.run(ensure_fresh_token(storage=storage, transport=transport))
+
+        assert exc_info.value.reason is None
+
     def test_503_is_transient_not_auth_error(self, tmp_path):
         storage = _seed_storage(tmp_path)
         transport, _ = _transport(503, "service unavailable")

@@ -18,6 +18,7 @@ mcp SDK はトークン有効期限をプロセス内にしか保持せず、再
     バックフィル: 0 = 全日付処理完了（データなし日は成功扱い）/ 1 = 1日以上失敗
     引数エラーは常に 1（2 は「データなし」の契約値のため使わない）
     75 = 別のプロセス（日次実行や手動実行）が実行中のため何もしなかった（成功でも失敗でもない）
+    77 = 認証が失効しており、利用者が --login をやり直すまで直らない（単日・バックフィル共通）
 
 ※ 空ファイルのスキップマークは「全取得が成功してデータが無かった」場合のみ作る
    （セッション0件、または全セッションの本文が正当に空）。通信エラー等の異常は
@@ -72,8 +73,40 @@ LOGIN_HINT = "認証が失効しています。リポジトリ直下で `.venv/b
 # ---------------------------------------------------------------------------
 
 
+# 認証にユーザー操作（--login）が要る失敗の終了コード（sysexits.h の EX_NOPERM）。
+# 一時障害(1)と区別する。ラッパー（run_mori_catchup.sh の AUTH_EXIT）はこの値で通知を出し分ける
+# ので、ログの文言を変えても通知は壊れない。
+AUTH_EXIT = 77
+
+
 class AuthRequiredError(Exception):
-    """保存済みトークンが無効で、ブラウザ再認証が必要な状態。"""
+    """保存済みトークンが無効で、ブラウザ再認証が必要な状態。
+
+    reason はトークンエンドポイントが返した OAuth のエラーコード
+    （invalid_client / invalid_grant 等）。応答から読めなかった時や、
+    そもそも保存済みトークンが無い時は None。
+    """
+
+    def __init__(self, message: str, reason: str | None = None) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _rejection_reason(resp: "httpx2.Response") -> str | None:
+    """トークンエンドポイントの拒否応答から OAuth のエラーコードを取り出す（読めなければ None）。"""
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    error = body.get("error") if isinstance(body, dict) else None
+    return error if isinstance(error, str) else None
+
+
+# 拒否の種類ごとの説明。どちらも直し方は --login だが、原因の見立てが違う
+_REJECTION_LABELS = {
+    "invalid_client": "クライアント登録が拒否されました",
+    "invalid_grant": "リフレッシュトークンが無効です",
+}
 
 
 _last_refresh_monotonic: float | None = None
@@ -133,8 +166,13 @@ async def ensure_fresh_token(
         raise RuntimeError(f"トークンエンドポイントに接続できません: {e}") from e
 
     if resp.status_code in (400, 401):
-        # invalid_grant 等 — リフレッシュトークン自体が無効
-        raise AuthRequiredError(f"トークン更新拒否 (HTTP {resp.status_code}): {resp.text[:200]} — {LOGIN_HINT}")
+        # invalid_grant（リフレッシュトークンが無効）/ invalid_client（クライアント登録が拒否）等
+        reason = _rejection_reason(resp)
+        label = _REJECTION_LABELS.get(reason or "", "トークン更新が拒否されました")
+        raise AuthRequiredError(
+            f"{label} (HTTP {resp.status_code}, {reason or 'error 不明'}): {resp.text[:200]} — {LOGIN_HINT}",
+            reason=reason,
+        )
     if resp.status_code != 200:
         # 5xx 等の一時障害は認証失効ではない
         raise RuntimeError(f"トークンエンドポイント一時障害 (HTTP {resp.status_code}): {resp.text[:200]}")
@@ -483,8 +521,9 @@ async def download_single_date(target_day: date, data_dir: str) -> int:
 
     Returns:
         0 = データあり保存成功
-        1 = API・認証エラー（ファイル変更なし・次回再試行）
+        1 = API エラー（ファイル変更なし・次回再試行）
         2 = 全取得が成功しデータなし — セッション0件または全セッション本文空（空ファイルでスキップマーク）
+        77 = 認証が失効（ファイル変更なし・利用者が --login するまで直らない）
     """
     out_path = os.path.join(data_dir, f"{FILE_PREFIX}{target_day.isoformat()}.txt")
     print(f"Fetching mori sessions for {target_day} (Asia/Tokyo) ...")
@@ -549,13 +588,13 @@ async def download_single_date(target_day: date, data_dir: str) -> int:
             return 0
     except AuthRequiredError as e:
         print(f"  → 認証エラー: {e}", file=sys.stderr)
-        return 1
+        return AUTH_EXIT
     except BaseExceptionGroup as eg:
         auth_err = _find_auth_error(eg)
         if auth_err:
             print(f"  → 認証エラー: {auth_err}", file=sys.stderr)
-        else:
-            print(f"  → API error for {target_day}: {eg!r}", file=sys.stderr)
+            return AUTH_EXIT
+        print(f"  → API error for {target_day}: {eg!r}", file=sys.stderr)
         return 1
     except OSError as e:
         # ディスクフル・権限等の書き込み障害
@@ -575,6 +614,7 @@ async def download_with_retry(target_day: date, data_dir: str, retries: int = 2,
     実運用でサーバー切断(ReadError/ConnectError 等)が散発することが確認されて
     おり、多くは時間を置いたリトライで成功する。失敗が残っても翌日の
     バックフィルで自動再試行されるため、 here での再試行は控えめでよい。
+    認証失効（AUTH_EXIT）は待っても直らないので再試行しない。
     """
     wait = TRANSIENT_RETRY_WAIT_SEC if wait_sec is None else wait_sec
     rc = await download_single_date(target_day, data_dir)
@@ -662,7 +702,7 @@ def _refresh_or_exit() -> None:
             return
         except AuthRequiredError as e:
             print(f"認証エラー: {e}", file=sys.stderr)
-            sys.exit(1)
+            sys.exit(AUTH_EXIT)
         except Exception as e:
             if attempt == 2:
                 print(f"トークン更新エラー: {type(e).__name__}: {e}", file=sys.stderr)
@@ -689,7 +729,7 @@ def main() -> None:
         epilog=(
             "単日系(--date/--days-ago)とバックフィル系(--start-date/--end-date/--days-back/"
             "--refetch-recent)は排他。終了コード: 単日=0成功/1エラー/2データなし、"
-            "バックフィル=0完了/1失敗、引数エラー=1"
+            "バックフィル=0完了/1失敗、引数エラー=1、認証失効=77、他が実行中=75"
         ),
     )
     parser.add_argument("--login", action="store_true", help="初回 OAuth 認証（ブラウザが開く）")
@@ -776,7 +816,7 @@ def _run(args: argparse.Namespace) -> None:
             sys.exit(asyncio.run(do_list_tools()))
         except AuthRequiredError as e:
             print(f"認証エラー: {e}", file=sys.stderr)
-            sys.exit(1)
+            sys.exit(AUTH_EXIT)
 
     os.makedirs(DATA_DIR, exist_ok=True)
     today = _today_jst()
@@ -839,6 +879,10 @@ def _run(args: argparse.Namespace) -> None:
     for i, target in enumerate(targets, 1):
         print(f"\n[{i}/{len(targets)}] {target} を処理中...")
         rc = asyncio.run(download_with_retry(target, DATA_DIR))
+        if rc == AUTH_EXIT:
+            # 残りの日も同じ理由で失敗するだけなので回さない（レート制限の待ち時間も無駄になる）
+            print(f"認証が失効しているため、{target} 以降の {len(targets) - i + 1} 日分を中断します。", file=sys.stderr)
+            sys.exit(AUTH_EXIT)
         if rc == 1:
             failed.append(target)
         if i < len(targets):
