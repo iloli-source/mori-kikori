@@ -102,6 +102,9 @@ def _rejection_reason(resp: "httpx2.Response") -> str | None:
     return error if isinstance(error, str) else None
 
 
+# 400/401 でも、サーバー都合の一時的な拒否を示すエラーコード。認証失効（要 --login）にしない
+_TRANSIENT_OAUTH_ERRORS = frozenset({"temporarily_unavailable", "server_error", "slow_down"})
+
 # 拒否の種類ごとの説明。どちらも直し方は --login だが、原因の見立てが違う
 _REJECTION_LABELS = {
     "invalid_client": "クライアント登録が拒否されました",
@@ -109,7 +112,9 @@ _REJECTION_LABELS = {
 }
 
 
-_last_refresh_monotonic: float | None = None
+# 最後にトークンを更新した時刻（time.time() の実時間）。経過時間の判定に monotonic を使うと、
+# スリープ中は時計が進まないため「まだ新しい」と誤判定し、切れたトークンを使い続ける
+_last_refresh_at: float | None = None
 
 # アクセストークンは1時間有効。長時間実行ではこの間隔で再リフレッシュする
 REFRESH_MARGIN_SEC = 40 * 60
@@ -145,7 +150,7 @@ async def ensure_fresh_token(
 
     storage / transport はテスト用の注入ポイント（本番は既定値でよい）。
     """
-    global _last_refresh_monotonic
+    global _last_refresh_at
     storage = storage or FileTokenStorage()
     tokens = await storage.get_tokens()
     client_info = await storage.get_client_info()
@@ -168,6 +173,8 @@ async def ensure_fresh_token(
     if resp.status_code in (400, 401):
         # invalid_grant（リフレッシュトークンが無効）/ invalid_client（クライアント登録が拒否）等
         reason = _rejection_reason(resp)
+        if reason in _TRANSIENT_OAUTH_ERRORS:
+            raise RuntimeError(f"トークンエンドポイント一時障害 (HTTP {resp.status_code}, {reason}): {resp.text[:200]}")
         label = _REJECTION_LABELS.get(reason or "", "トークン更新が拒否されました")
         raise AuthRequiredError(
             f"{label} (HTTP {resp.status_code}, {reason or 'error 不明'}): {resp.text[:200]} — {LOGIN_HINT}",
@@ -182,12 +189,14 @@ async def ensure_fresh_token(
         # ローテーションされない実装への保険: 既存のリフレッシュトークンを維持
         new_tokens = new_tokens.model_copy(update={"refresh_token": tokens.refresh_token})
     await storage.set_tokens(new_tokens)
-    _last_refresh_monotonic = time.monotonic()
+    _last_refresh_at = time.time()
 
 
 async def refresh_if_stale() -> None:
     """アクセストークンの残り寿命が心許なければ再リフレッシュする（長時間実行用）。"""
-    if _last_refresh_monotonic is None or time.monotonic() - _last_refresh_monotonic > REFRESH_MARGIN_SEC:
+    # 実時間で測る。時計が巻き戻って経過が負になった時も、安全側に倒して更新する
+    elapsed = None if _last_refresh_at is None else time.time() - _last_refresh_at
+    if elapsed is None or elapsed < 0 or elapsed > REFRESH_MARGIN_SEC:
         await ensure_fresh_token()
 
 
@@ -617,15 +626,40 @@ async def download_with_retry(target_day: date, data_dir: str, retries: int = 2,
     認証失効（AUTH_EXIT）は待っても直らないので再試行しない。
     """
     wait = TRANSIENT_RETRY_WAIT_SEC if wait_sec is None else wait_sec
-    rc = await download_single_date(target_day, data_dir)
+    rc = await _download_confirming_auth(target_day, data_dir)
     attempts = 0
     while rc == 1 and attempts < retries:
         attempts += 1
         print(f"  → {target_day}: {wait}秒後に再試行します ({attempts}/{retries})")
         await asyncio.sleep(wait)
-        rc = await download_single_date(target_day, data_dir)
+        rc = await _download_confirming_auth(target_day, data_dir)
         wait *= 3  # バックオフ: 15秒 → 45秒
     return rc
+
+
+async def _download_confirming_auth(target_day: date, data_dir: str) -> int:
+    """1回分の取得。認証エラーになった時は、本当に失効したかをトークンエンドポイントで確かめる。
+
+    MCP セッション側の認証エラーは、リフレッシュトークンが生きていても起きる（SDK は 401 を受けると
+    更新を試さず対話認証へ進むため。スリープ明けにアクセストークンだけが切れていた、等）。
+    これを認証失効（AUTH_EXIT）として返すと、直る障害で利用者に再ログインを求めてしまう。
+
+    - 更新が拒否された → 本当の失効。AUTH_EXIT
+    - 更新できた → 取り直す（1回だけ）。それでも認証エラーなら AUTH_EXIT
+    - 確かめられなかった（通信断など）→ 一時障害として 1
+    """
+    rc = await download_single_date(target_day, data_dir)
+    if rc != AUTH_EXIT:
+        return rc
+    try:
+        await ensure_fresh_token()
+    except AuthRequiredError:
+        return AUTH_EXIT
+    except Exception as e:
+        print(f"  → {target_day}: 認証状態を確かめられませんでした ({type(e).__name__}: {e})", file=sys.stderr)
+        return 1
+    print(f"  → {target_day}: トークンを更新できたので取り直します。")
+    return await download_single_date(target_day, data_dir)
 
 
 def find_missing_dates(data_dir: str, start_date: date, end_date: date) -> list[date]:
@@ -814,8 +848,12 @@ def _run(args: argparse.Namespace) -> None:
     if args.list_tools:
         try:
             sys.exit(asyncio.run(do_list_tools()))
-        except AuthRequiredError as e:
-            print(f"認証エラー: {e}", file=sys.stderr)
+        except (AuthRequiredError, BaseExceptionGroup) as e:
+            # MCP セッション内の認証エラーは ExceptionGroup に包まれて出てくる
+            auth_err = _find_auth_error(e)
+            if auth_err is None:
+                raise
+            print(f"認証エラー: {auth_err}", file=sys.stderr)
             sys.exit(AUTH_EXIT)
 
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -882,6 +920,8 @@ def _run(args: argparse.Namespace) -> None:
         if rc == AUTH_EXIT:
             # 残りの日も同じ理由で失敗するだけなので回さない（レート制限の待ち時間も無駄になる）
             print(f"認証が失効しているため、{target} 以降の {len(targets) - i + 1} 日分を中断します。", file=sys.stderr)
+            if failed:
+                print(f"それまでに失敗した日付: {', '.join(str(d) for d in failed)}", file=sys.stderr)
             sys.exit(AUTH_EXIT)
         if rc == 1:
             failed.append(target)
