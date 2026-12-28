@@ -9,6 +9,7 @@ mcp SDK はトークン有効期限をプロセス内にしか保持せず、再
 使い方（リポジトリ直下で実行）:
     .venv/bin/python mori_fetch.py --login          # 初回認証（ブラウザが開く）
     .venv/bin/python mori_fetch.py --list-tools     # MCP ツール一覧とスキーマを表示
+    .venv/bin/python mori_fetch.py --status         # 動いているかを1画面で表示（通信なし）
     .venv/bin/python mori_fetch.py --date 2026-08-21
     .venv/bin/python mori_fetch.py --days-ago 1     # 前日分のみ
     .venv/bin/python mori_fetch.py                  # 未取得日を自動バックフィル
@@ -66,6 +67,9 @@ BACKFILL_DAY_INTERVAL_SEC = 7
 LIST_PAGE_SIZE = 50
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
+LOGS_DIR = os.path.join(os.path.dirname(__file__), "logs")
+# 直近何日を取得済みでも再取得するかの既定（run_mori_daily.sh の REFETCH_DAYS と同じ値・同じ環境変数）
+DEFAULT_REFETCH_DAYS = 8
 FILE_PREFIX = "mori_transcript_"
 
 LOGIN_HINT = "認証が失効しています。リポジトリ直下で `.venv/bin/python mori_fetch.py --login` を実行してください。"
@@ -862,6 +866,7 @@ def main() -> None:
     )
     parser.add_argument("--login", action="store_true", help="初回 OAuth 認証（ブラウザが開く）")
     parser.add_argument("--list-tools", action="store_true", help="MCP ツール一覧とスキーマを表示")
+    parser.add_argument("--status", action="store_true", help="動いているかを1画面で表示（通信なし・他の実行中でも見られる）")
     parser.add_argument("--date", type=str, help="取得する日付 (YYYY-MM-DD)")
     parser.add_argument("--days-ago", type=int, help="何日前のデータを取得するか (0=今日, 1=昨日)")
     parser.add_argument("--start-date", type=str, help="バックフィル開始日 (YYYY-MM-DD)")
@@ -884,6 +889,13 @@ def main() -> None:
         or args.days_back is not None
         or args.refetch_recent != 0
     )
+    if args.status:
+        if args.login or args.list_tools or single_day_opts or backfill_opts:
+            print("エラー: --status は他のオプションと併用できません。", file=sys.stderr)
+            sys.exit(1)
+        # 表示だけなので、実行ロックの外で行う（長いバックフィルの最中でも見られる。トークンにも触れない）
+        _print_status()
+        sys.exit(0)
     if args.login and args.list_tools:
         print("エラー: --login と --list-tools は併用できません。", file=sys.stderr)
         sys.exit(1)
@@ -921,6 +933,29 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(runlock.SKIP_EXIT)
+
+
+def _refetch_days_from_env() -> int:
+    """日次実行が使う再取得の日数（MORI_REFETCH_DAYS。不正な値は既定に倒す）。"""
+    try:
+        value = int(os.environ.get("MORI_REFETCH_DAYS", DEFAULT_REFETCH_DAYS))
+    except ValueError:
+        return DEFAULT_REFETCH_DAYS
+    return value if value >= 0 else DEFAULT_REFETCH_DAYS
+
+
+def _print_status() -> None:
+    # status_report は mori_fetch を読み込むので、循環を避けて使う時に読み込む
+    import status_report
+
+    status = status_report.collect(
+        data_dir=DATA_DIR,
+        logs_dir=LOGS_DIR,
+        tokens_path=FileTokenStorage().path,
+        today=_today_jst(),
+        refetch_days=_refetch_days_from_env(),
+    )
+    print(status_report.render(status))
 
 
 def _run(args: argparse.Namespace) -> None:
