@@ -290,3 +290,10 @@ class TestLongOutageWidensDefaultRange:
         fetched = run([])
 
         assert fetched[0] == TODAY - timedelta(days=49)
+
+    def test_long_history_with_only_recent_gaps_keeps_the_30_day_default(self, tmp_path, run):
+        # 古い履歴があっても、穴が直近にしか無ければ既定の範囲のまま（穴の日数から遡って範囲を狭めもしない）
+        for n in range(4, 101):
+            _write(tmp_path, TODAY - timedelta(days=n), fetched_on=TODAY, content="確定")
+
+        assert mori_fetch.default_backfill_start(str(tmp_path), TODAY, 0) == TODAY - timedelta(days=30)

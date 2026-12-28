@@ -358,6 +358,55 @@ class TestRender:
         assert "cron で動かしているなら問題ありません" in text
 
 
+class TestRetryLedgerInStatus:
+    def test_days_waiting_for_a_retry_and_given_up_days_are_shown(self, repo):
+        from retry_ledger import MAX_FAILED_DAYS, RetryLedger
+
+        _fill_settled(repo, days=60)
+        waiting, lost = TODAY - timedelta(days=52), TODAY - timedelta(days=45)
+        ledger = RetryLedger(str(repo / "data"))
+        ledger.record_failure(waiting, TODAY)
+        for n in range(MAX_FAILED_DAYS):
+            ledger.record_failure(lost, TODAY - timedelta(days=n))
+        ledger.save()
+
+        st = _collect(repo)
+        text = status_report.render(st)
+
+        assert st.awaiting_refetch == [waiting]
+        assert st.given_up == [lost]
+        assert f"自動取得をやめた日: {lost.isoformat()}（1 日） ←" in text
+        assert "--date" in text
+
+    def test_given_up_hole_does_not_widen_the_window(self, repo):
+        from retry_ledger import MAX_FAILED_DAYS, RetryLedger
+
+        _fill_settled(repo, days=60)
+        hole = TODAY - timedelta(days=45)
+        (repo / "data" / f"{PREFIX}{hole.isoformat()}.txt").unlink()
+        assert _collect(repo).window_start < TODAY - timedelta(days=30)
+        ledger = RetryLedger(str(repo / "data"))
+        for n in range(MAX_FAILED_DAYS):
+            ledger.record_failure(hole, TODAY - timedelta(days=n))
+        ledger.save()
+
+        assert _collect(repo).window_start == TODAY - timedelta(days=30)
+
+    def test_stale_success_is_flagged(self, repo):
+        (repo / "logs" / ".last-success-date").write_text((TODAY - timedelta(days=10)).isoformat())
+
+        text = status_report.render(_collect(repo))
+
+        assert "10 日前） ←" in text
+
+    def test_yesterdays_success_is_not_flagged_as_a_problem(self, repo):
+        (repo / "logs" / ".last-success-date").write_text((TODAY - timedelta(days=1)).isoformat())
+
+        line = next(l for l in status_report.render(_collect(repo)).splitlines() if "最終成功日" in l)
+
+        assert "←" not in line
+
+
 class TestProbeLaunchd:
     def _run(self, monkeypatch, platform, returncode=0, error=None):
         calls = []
@@ -448,6 +497,13 @@ class TestCli:
         text = self._status_text(monkeypatch, tmp_path, capsys, bad)
 
         assert "不正な値です" in text and "定時実行が失敗します" in text
+        assert "← 設定を直してください" in text
+
+    def test_empty_refetch_setting_is_treated_as_unset(self, monkeypatch, tmp_path, capsys):
+        # シェル側（${MORI_REFETCH_DAYS:-8}）は空文字を未指定として扱う。画面だけ「失敗します」と言わない
+        text = self._status_text(monkeypatch, tmp_path, capsys, "")
+
+        assert "不正な値" not in text
 
     @pytest.mark.parametrize("extra", [["--login"], ["--list-tools"], ["--date", "2026-09-01"], ["--refetch-recent", "8"]])
     def test_status_cannot_be_combined_with_other_options(self, monkeypatch, capsys, extra):
