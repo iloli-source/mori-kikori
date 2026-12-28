@@ -321,3 +321,100 @@ def test_catchup_does_not_infer_auth_expiry_from_log_text(repo):
 def test_daily_passes_auth_exit_code_through(repo):
     r = _run(repo, "run_mori_daily.sh", FAKE_EXIT=str(AUTH_EXIT))
     assert r.returncode == AUTH_EXIT
+
+
+# ---------- 通知は原因ごとに1日1回、直ったら1回 ----------
+
+
+def _notifications(repo: Path) -> list[str]:
+    log = repo / "logs" / "mori-catchup.log"
+    return [line for line in log.read_text().splitlines() if "notify:" in line] if log.exists() else []
+
+
+def _catchup(repo: Path, exit_code: int):
+    return _run(repo, "run_mori_catchup.sh", MORI_DAILY_SCRIPT=str(_fake_daily(repo, exit_code)))
+
+
+def test_same_cause_is_notified_once_per_day(repo):
+    for _ in range(3):
+        _catchup(repo, AUTH_EXIT)
+    assert len(_notifications(repo)) == 1
+    # 失敗の数え方は変えない
+    assert (repo / "logs" / ".consecutive-failures").read_text().strip() == "3"
+
+
+def test_repeated_generic_failures_notify_once_not_every_hour(repo):
+    for _ in range(5):
+        _catchup(repo, 1)
+    notes = _notifications(repo)
+    assert len(notes) == 1
+    assert "3 回連続" in notes[0]
+
+
+def test_a_different_cause_is_notified_even_on_the_same_day(repo):
+    for _ in range(3):
+        _catchup(repo, 1)
+    _catchup(repo, AUTH_EXIT)
+    notes = _notifications(repo)
+    assert len(notes) == 2
+    assert "--login" in notes[1]
+
+
+def test_alternating_causes_do_not_renotify_the_same_cause(repo):
+    # 本当に失効している状態で通信も不安定だと、認証失効と一時障害が交互に返る
+    for _ in range(3):
+        _catchup(repo, 1)  # 3回目で「連続失敗」を通知
+    for code in (AUTH_EXIT, 1, AUTH_EXIT, 1, AUTH_EXIT):
+        _catchup(repo, code)
+    assert len(_notifications(repo)) == 2
+
+
+def test_still_broken_on_the_next_day_is_notified_again(repo):
+    _catchup(repo, AUTH_EXIT)
+    marker = repo / "logs" / ".last-notified"
+    reason = marker.read_text().split(maxsplit=1)[1]
+    marker.write_text(f"2000-01-01 {reason}")  # きのう以前に通知済みの状態
+    _catchup(repo, AUTH_EXIT)
+    assert len(_notifications(repo)) == 2
+
+
+def test_broken_lock_helper_is_notified_once_per_day(repo):
+    (repo / "runlock.py").write_text("raise SystemExit(1)\n")
+    for _ in range(5):
+        _run(repo, "run_mori_catchup.sh")
+    assert len(_notifications(repo)) == 1
+
+
+def test_skipped_run_is_not_a_recovery(repo):
+    # 他が実行中で何もしなかった（75）だけでは、直ったことにならない
+    _catchup(repo, AUTH_EXIT)
+    _catchup(repo, SKIP_EXIT)
+    assert len(_notifications(repo)) == 1
+    assert (repo / "logs" / ".last-notified").exists()
+
+
+def test_broken_python_is_notified_once_per_day(repo):
+    _break_python(repo)
+    for _ in range(3):
+        _run(repo, "run_mori_catchup.sh")
+    assert len(_notifications(repo)) == 1
+
+
+def test_recovery_is_notified_once_after_a_notified_failure(repo):
+    _catchup(repo, AUTH_EXIT)
+    _catchup(repo, 0)
+    notes = _notifications(repo)
+    assert len(notes) == 2
+    assert "復旧" in notes[1]
+    assert not (repo / "logs" / ".last-notified").exists()
+    # 次の成功では出さない
+    (repo / "logs" / ".last-success-date").unlink()
+    _catchup(repo, 0)
+    assert len(_notifications(repo)) == 2
+
+
+def test_no_recovery_notice_when_nothing_was_notified(repo):
+    # 通知に至らなかった失敗（連続2回まで）からの成功は静かに戻る
+    _catchup(repo, 1)
+    _catchup(repo, 0)
+    assert _notifications(repo) == []
