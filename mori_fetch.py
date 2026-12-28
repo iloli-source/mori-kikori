@@ -38,7 +38,6 @@ import sys
 import time
 import urllib.parse
 import webbrowser
-from collections.abc import Iterable
 from contextlib import AsyncExitStack
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -761,7 +760,7 @@ def saved_days(data_dir: str, before: date) -> list[date]:
     return sorted(days)
 
 
-def default_backfill_start(data_dir: str, today: date, refetch_days: int, given_up: Iterable[date] = ()) -> date:
+def default_backfill_start(data_dir: str, today: date, refetch_days: int) -> date:
     """範囲指定なしのバックフィルの開始日。
 
     ふだんは直近 DEFAULT_DAYS_BACK 日。それより前に未取得の日が残っている時（長く止まっていた、
@@ -772,8 +771,6 @@ def default_backfill_start(data_dir: str, today: date, refetch_days: int, given_
       回収をやめてしまうと、回収中に失敗した日や、先に単日実行した時の古い穴が黙って捨てられる
     - 最初に保存した日より前へは遡らない（使い始める前の日を取りに行かない）
     - 遡るのは MAX_CATCHUP_DAYS 日まで。data/ が空の時は広げない（初回に大量取得しない）
-    - given_up（何日も失敗し続けて自動の対象から外した日）は穴として数えない。数えると、
-      取れない日が1つあるだけで、広げた範囲の実行を毎時いつまでも繰り返す
     """
     default_start = today - timedelta(days=DEFAULT_DAYS_BACK)
     saved = saved_days(data_dir, before=today)
@@ -782,21 +779,20 @@ def default_backfill_start(data_dir: str, today: date, refetch_days: int, given_
     oldest_allowed = max(saved[0], today - timedelta(days=MAX_CATCHUP_DAYS))
     if oldest_allowed >= default_start:
         return default_start
-    skip = set(given_up)
-    missing = [d for d in find_missing_dates(data_dir, oldest_allowed, today - timedelta(days=1)) if d not in skip]
+    missing = find_missing_dates(data_dir, oldest_allowed, today - timedelta(days=1))
     if not missing:
         return default_start
     return min(default_start, max(missing[0] - timedelta(days=refetch_days), oldest_allowed))
 
 
 def carried_over_retries(ledger: RetryLedger, today: date, start: date) -> list[date]:
-    """前の実行で失敗し、今回の範囲（start 以降）からは外れている日のうち、まだ自動で再試行する日。
+    """前の実行で失敗し、今回の範囲（start 以降）からは外れている日（遡る上限より前の日は除く）。
 
     範囲内の日は plan_backfill が拾う。ここで拾うのは、長く止まっていた後の回収の途中で
     取り直しに失敗した古い日（ファイルはあるので「未取得」としては数えられない）。
     """
     oldest = today - timedelta(days=MAX_CATCHUP_DAYS)
-    return [d for d in ledger.pending() if oldest <= d < start]
+    return [d for d in ledger.days() if oldest <= d < start]
 
 
 def plan_backfill(data_dir: str, start: date, end: date, refetch_days: int) -> tuple[list[date], list[date]]:
@@ -1049,6 +1045,14 @@ def _print_status() -> None:
     print(status_report.render(status))
 
 
+def _download_one_day(target: date) -> int:
+    """単日実行（--date / --days-ago）。取れた日は、失敗の記録からも消す。"""
+    rc = asyncio.run(download_with_retry(target, DATA_DIR))
+    if rc in (0, 2):
+        RetryLedger(DATA_DIR).record_success(target)
+    return rc
+
+
 def _run(args: argparse.Namespace) -> None:
     """引数検証済みの本処理（実行ロック保持中に呼ばれる）。"""
     if args.login:
@@ -1086,7 +1090,7 @@ def _run(args: argparse.Namespace) -> None:
             print("エラー: 日付は YYYY-MM-DD 形式で指定してください。", file=sys.stderr)
             sys.exit(1)
         _refresh_or_exit()
-        sys.exit(asyncio.run(download_with_retry(target, DATA_DIR)))
+        sys.exit(_download_one_day(target))
 
     if args.days_ago is not None:
         if args.days_ago < 0:
@@ -1094,7 +1098,7 @@ def _run(args: argparse.Namespace) -> None:
             sys.exit(1)
         target = today - timedelta(days=args.days_ago)
         _refresh_or_exit()
-        sys.exit(asyncio.run(download_with_retry(target, DATA_DIR)))
+        sys.exit(_download_one_day(target))
 
     # デフォルト: 未取得日の自動バックフィル（当日は対象外 — 記録が確定していないため）
     days_back = args.days_back if args.days_back is not None else DEFAULT_DAYS_BACK
@@ -1108,7 +1112,7 @@ def _run(args: argparse.Namespace) -> None:
     is_default_range = args.start_date is None and args.days_back is None and args.end_date is None
     if is_default_range:
         # 範囲を何も指定していない時だけ、古い穴の回収に広げる（指定した時は指定どおりの範囲だけを見る）
-        widened = default_backfill_start(DATA_DIR, today, args.refetch_recent, ledger.given_up())
+        widened = default_backfill_start(DATA_DIR, today, args.refetch_recent)
         if widened < start:
             print(f"{DEFAULT_DAYS_BACK} 日より前に未取得の日があるため、{widened} まで遡って回収します。")
             start = widened
@@ -1147,17 +1151,15 @@ def _run(args: argparse.Namespace) -> None:
             if failed:
                 print(f"それまでに失敗した日付: {', '.join(str(d) for d in failed)}", file=sys.stderr)
             _print_summary(tally, failed, started, undone=undone)
-            ledger.save()
             sys.exit(AUTH_EXIT)
         if rc == 1:
             failed.append(target)
-            ledger.record_failure(target, today)
+            ledger.record_failure(target)
         else:
             ledger.record_success(target)
         if i < len(targets):
             time.sleep(BACKFILL_DAY_INTERVAL_SEC)
 
-    ledger.save()
     _print_summary(tally, failed, started)
     if failed:
         print(f"失敗した日付: {', '.join(str(d) for d in failed)}", file=sys.stderr)
