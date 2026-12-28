@@ -74,34 +74,9 @@ class FileTokenStorage:
         finally:
             os.close(fd)
 
-    def set_aside(self) -> str | None:
-        """保存済みの内容を退避ファイルへ移し、空の状態にする（--login の登録やり直し用）。
-
-        戻り値は退避ファイルのパス（保存済みの内容が無ければ None）。
-        退避は同じディレクトリ内の rename なので、途中で落ちても「元の場所にある」か
-        「退避先にある」のどちらかで、内容が半端に失われることはない。権限（0600）も引き継ぐ。
-        """
-        if not os.path.exists(self.path):
-            return None
-        backup = f"{self.path}.bak-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
-        os.replace(self.path, backup)
-        os.chmod(backup, 0o600)
-        self._sync_dir()
-        return backup
-
-    def restore(self, backup: str | None) -> None:
-        """set_aside の前の状態に戻す。退避が無かった場合は、その間に作られたファイルを消す。"""
-        if backup is None:
-            if os.path.exists(self.path):
-                os.unlink(self.path)
-        else:
-            os.replace(backup, self.path)
-        self._sync_dir()
-
-    def discard_backup(self, backup: str | None) -> None:
-        """不要になった退避ファイルを消す（古いトークンを置きっぱなしにしない）。"""
-        if backup is not None and os.path.exists(backup):
-            os.unlink(backup)
+    def has_tokens(self) -> bool:
+        """トークンが保存されているか（認可とトークン交換まで済んだか）。"""
+        return bool(self._load().get("tokens"))
 
     async def get_tokens(self) -> OAuthToken | None:
         """保存済みトークンを返す。expires_in は取得時刻からの残り秒数に補正する。
