@@ -82,6 +82,37 @@ class TestEnsureFreshToken:
         with pytest.raises(AuthRequiredError):
             asyncio.run(ensure_fresh_token(storage=storage, transport=transport))
 
+    @pytest.mark.parametrize("error,label", [("invalid_client", "クライアント登録"), ("invalid_grant", "リフレッシュトークン")])
+    def test_rejection_reason_is_distinguished(self, tmp_path, error, label):
+        # invalid_client（登録が拒否）と invalid_grant（トークンが無効）は直し方の見立てが違うので言い分ける
+        storage = _seed_storage(tmp_path)
+        transport, _ = _transport(400, {"error": error})
+
+        with pytest.raises(AuthRequiredError) as exc_info:
+            asyncio.run(ensure_fresh_token(storage=storage, transport=transport))
+
+        assert exc_info.value.reason == error
+        assert label in str(exc_info.value)
+        assert mori_fetch.LOGIN_HINT in str(exc_info.value)
+
+    def test_rejection_without_json_body_still_raises_auth_required(self, tmp_path):
+        storage = _seed_storage(tmp_path)
+        transport, _ = _transport(401, "unauthorized")
+
+        with pytest.raises(AuthRequiredError) as exc_info:
+            asyncio.run(ensure_fresh_token(storage=storage, transport=transport))
+
+        assert exc_info.value.reason is None
+
+    @pytest.mark.parametrize("error", ["temporarily_unavailable", "server_error", "slow_down"])
+    def test_transient_oauth_error_codes_are_not_auth_expiry(self, tmp_path, error):
+        # 400 でも、サーバー都合の一時的な拒否なら再ログインを求めない
+        storage = _seed_storage(tmp_path)
+        transport, _ = _transport(400, {"error": error})
+
+        with pytest.raises(RuntimeError):
+            asyncio.run(ensure_fresh_token(storage=storage, transport=transport))
+
     def test_503_is_transient_not_auth_error(self, tmp_path):
         storage = _seed_storage(tmp_path)
         transport, _ = _transport(503, "service unavailable")
@@ -94,6 +125,63 @@ class TestEnsureFreshToken:
 
         with pytest.raises(AuthRequiredError):
             asyncio.run(ensure_fresh_token(storage=storage, transport=httpx2.MockTransport(lambda r: httpx2.Response(500))))
+
+
+class TestRefreshIfStale:
+    """長時間実行中の再更新。スリープを挟んでも、切れたアクセストークンを使い続けない。"""
+
+    def _refresh_ok(self, tmp_path):
+        storage = _seed_storage(tmp_path)
+        transport, _ = _transport(
+            200, {"access_token": "new-access", "token_type": "Bearer", "expires_in": 3600, "refresh_token": "new-refresh"}
+        )
+        asyncio.run(ensure_fresh_token(storage=storage, transport=transport))
+
+    def _count_refreshes(self, monkeypatch):
+        calls = []
+
+        async def counting():
+            calls.append(1)
+
+        monkeypatch.setattr(mori_fetch, "ensure_fresh_token", counting)
+        return calls
+
+    def test_refreshes_after_wall_clock_time_passed_while_asleep(self, tmp_path, monkeypatch):
+        # 反例（実際に発生）: 取得中に Mac が1時間スリープ。スリープ中は monotonic の時計が進まないため
+        # 「まだ新しい」と判定して再更新せず、切れたトークンで 401 → 全日が認証失効扱いになった
+        clock = {"wall": 1_000_000.0, "mono": 50.0}
+        monkeypatch.setattr(mori_fetch.time, "time", lambda: clock["wall"])
+        monkeypatch.setattr(mori_fetch.time, "monotonic", lambda: clock["mono"])
+        self._refresh_ok(tmp_path)
+        calls = self._count_refreshes(monkeypatch)
+
+        clock["wall"] += 66 * 60  # スリープで実時間だけが進む
+        asyncio.run(mori_fetch.refresh_if_stale())
+
+        assert calls == [1]
+
+    def test_refreshes_when_the_clock_went_backwards(self, tmp_path, monkeypatch):
+        # 時計が巻き戻ると経過時間が負になる。「まだ新しい」と決めつけず、安全側に倒して更新する
+        clock = {"wall": 1_000_000.0}
+        monkeypatch.setattr(mori_fetch.time, "time", lambda: clock["wall"])
+        self._refresh_ok(tmp_path)
+        calls = self._count_refreshes(monkeypatch)
+
+        clock["wall"] -= 3600
+        asyncio.run(mori_fetch.refresh_if_stale())
+
+        assert calls == [1]
+
+    def test_does_not_refresh_while_token_is_still_fresh(self, tmp_path, monkeypatch):
+        clock = {"wall": 1_000_000.0}
+        monkeypatch.setattr(mori_fetch.time, "time", lambda: clock["wall"])
+        self._refresh_ok(tmp_path)
+        calls = self._count_refreshes(monkeypatch)
+
+        clock["wall"] += 10 * 60
+        asyncio.run(mori_fetch.refresh_if_stale())
+
+        assert calls == []
 
 
 class TestFileTokenStorage:

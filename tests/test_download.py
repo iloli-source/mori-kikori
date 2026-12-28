@@ -241,3 +241,232 @@ class TestNonDictSessionEntries:
 
         assert rc == 1
         assert not _out(tmp_path).exists()
+
+
+class TestAuthExitCode:
+    """認証にユーザー操作が要る失敗は、一時障害(1)と区別して 77 で伝える。"""
+
+    def test_auth_error_returns_77_and_leaves_no_file(self, tmp_path, stubbed):
+        stubbed(StubClient(list_response={"sessions": [SESSION]}, fetch_error=mori_fetch.AuthRequiredError("expired")))
+
+        rc = asyncio.run(download_single_date(DAY, str(tmp_path)))
+
+        assert rc == mori_fetch.AUTH_EXIT == 77
+        assert not _out(tmp_path).exists()
+
+    def test_auth_error_inside_exception_group_returns_77(self, tmp_path, stubbed):
+        group = BaseExceptionGroup("tg", [mori_fetch.AuthRequiredError("expired")])
+        stubbed(StubClient(list_response={"sessions": [SESSION]}, fetch_error=group))
+
+        rc = asyncio.run(download_single_date(DAY, str(tmp_path)))
+
+        assert rc == 77
+
+    def _expired_client(self, stubbed, heal_after: int | None = None):
+        """認証エラーを返す MCP セッションの代役。heal_after 回目の呼び出しから正常に戻る。"""
+        calls = {"n": 0}
+
+        class Expired(StubClient):
+            async def call_tool_json(self, name, args):
+                calls["n"] += 1
+                if heal_after is not None and calls["n"] > heal_after:
+                    return await StubClient.call_tool_json(self, name, args)
+                raise mori_fetch.AuthRequiredError("expired")
+
+        stubbed(Expired(list_response={"sessions": [SESSION]}, fetch_response=TRANSCRIPT))
+        return calls
+
+    def _token_endpoint(self, monkeypatch, outcome):
+        asked = []
+
+        async def fake_refresh():
+            asked.append(1)
+            if outcome is not None:
+                raise outcome
+
+        monkeypatch.setattr(mori_fetch, "ensure_fresh_token", fake_refresh)
+        return asked
+
+    def test_really_expired_auth_is_not_retried_with_backoff(self, tmp_path, stubbed, monkeypatch):
+        # トークンエンドポイントも拒否 = 本当の失効。待っても直らないので、一時障害用の再試行に入れない
+        from mori_fetch import download_with_retry
+
+        calls = self._expired_client(stubbed)
+        asked = self._token_endpoint(monkeypatch, mori_fetch.AuthRequiredError("rejected"))
+
+        rc = asyncio.run(download_with_retry(DAY, str(tmp_path), wait_sec=0))
+
+        assert rc == 77
+        assert calls["n"] == 1
+        assert asked == [1]
+
+    def test_expired_access_token_is_refreshed_and_the_day_is_fetched(self, tmp_path, stubbed, monkeypatch):
+        # 反例（実際に発生）: スリープ明けにアクセストークンだけが切れていた。リフレッシュトークンは
+        # 生きているので、更新して取り直せば取れる。これを認証失効（77）にしない
+        from mori_fetch import download_with_retry
+
+        self._expired_client(stubbed, heal_after=1)
+        asked = self._token_endpoint(monkeypatch, None)
+
+        rc = asyncio.run(download_with_retry(DAY, str(tmp_path), wait_sec=0))
+
+        assert rc == 0
+        assert asked == [1]
+        assert _out(tmp_path).read_text(encoding="utf-8") == "# テスト会話\n[10:00:00] こんにちは"
+
+    def test_token_endpoint_unreachable_is_transient_not_auth_expiry(self, tmp_path, stubbed, monkeypatch):
+        # 確かめられなかっただけの時は、利用者に再ログインを求めない
+        from mori_fetch import download_with_retry
+
+        self._expired_client(stubbed)
+        self._token_endpoint(monkeypatch, RuntimeError("network down"))
+
+        rc = asyncio.run(download_with_retry(DAY, str(tmp_path), retries=0, wait_sec=0))
+
+        assert rc == 1
+
+    def test_auth_error_during_a_backoff_retry_is_also_confirmed(self, tmp_path, stubbed, monkeypatch):
+        # 1回目は通信断、待って再試行したらアクセストークンが切れていた、という順でも取り直す
+        from mori_fetch import download_with_retry
+
+        calls = {"n": 0}
+
+        class DownThenExpired(StubClient):
+            async def call_tool_json(self, name, args):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RuntimeError("down")
+                if calls["n"] == 2:
+                    raise mori_fetch.AuthRequiredError("expired")
+                return await StubClient.call_tool_json(self, name, args)
+
+        stubbed(DownThenExpired(list_response={"sessions": [SESSION]}, fetch_response=TRANSCRIPT))
+        asked = self._token_endpoint(monkeypatch, None)
+
+        rc = asyncio.run(download_with_retry(DAY, str(tmp_path), retries=1, wait_sec=0))
+
+        assert rc == 0
+        assert asked == [1]
+
+    def test_refetch_that_stalled_for_long_is_transient_not_auth_expiry(self, tmp_path, stubbed, monkeypatch):
+        # 反例: 取り直しの最中に再びスリープし、更新したトークンがその間に切れた。失効と決めつけない
+        from mori_fetch import download_with_retry
+
+        clock = {"wall": 1_000_000.0}
+        monkeypatch.setattr(mori_fetch.time, "time", lambda: clock["wall"])
+        calls = {"n": 0}
+
+        class ExpiredAndSlow(StubClient):
+            async def call_tool_json(self, name, args):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    clock["wall"] += 66 * 60  # 取り直しの途中で実時間だけが進む
+                raise mori_fetch.AuthRequiredError("expired")
+
+        stubbed(ExpiredAndSlow())
+        self._token_endpoint(monkeypatch, None)
+
+        rc = asyncio.run(download_with_retry(DAY, str(tmp_path), retries=0, wait_sec=0))
+
+        assert rc == 1
+
+    def test_still_rejected_after_a_successful_refresh_is_auth_expiry(self, tmp_path, stubbed, monkeypatch):
+        from mori_fetch import download_with_retry
+
+        calls = self._expired_client(stubbed)
+        self._token_endpoint(monkeypatch, None)
+
+        rc = asyncio.run(download_with_retry(DAY, str(tmp_path), wait_sec=0))
+
+        assert rc == 77
+        assert calls["n"] == 2  # 更新後の取り直しは1回だけ
+
+
+class TestBackfillStopsOnAuthError:
+    def _run_main(self, monkeypatch, tmp_path, argv, results):
+        import sys as _sys
+        from datetime import timedelta
+
+        today = date(2026, 9, 1)
+        seen = []
+
+        async def fake_download(target_day, data_dir, **kw):
+            seen.append(target_day)
+            return results[len(seen) - 1]
+
+        monkeypatch.setattr(mori_fetch, "DATA_DIR", str(tmp_path))
+        monkeypatch.setattr(mori_fetch, "_today_jst", lambda: today)
+        monkeypatch.setattr(mori_fetch, "_refresh_or_exit", lambda: None)
+        monkeypatch.setattr(mori_fetch, "download_with_retry", fake_download)
+        monkeypatch.setattr(mori_fetch, "BACKFILL_DAY_INTERVAL_SEC", 0)
+        monkeypatch.setattr(_sys, "argv", ["mori_fetch.py", *argv])
+        with pytest.raises(SystemExit) as exc_info:
+            mori_fetch.main()
+        return exc_info.value.code, seen, today - timedelta(days=3)
+
+    def test_backfill_exits_77_and_skips_remaining_days(self, monkeypatch, tmp_path, capsys):
+        code, seen, first = self._run_main(monkeypatch, tmp_path, ["--days-back", "3"], [77, 0, 0])
+
+        assert code == 77
+        assert seen == [first]
+        assert "3 日分を中断" in capsys.readouterr().err
+
+    def test_backfill_reports_earlier_failures_when_it_stops(self, monkeypatch, tmp_path, capsys):
+        code, seen, first = self._run_main(monkeypatch, tmp_path, ["--days-back", "3"], [1, 77, 0])
+
+        assert code == 77
+        assert len(seen) == 2
+        err = capsys.readouterr().err
+        assert "2 日分を中断" in err
+        assert f"それまでに失敗した日付: {first}" in err
+
+    def test_backfill_with_only_transient_failures_still_exits_1(self, monkeypatch, tmp_path):
+        code, seen, _ = self._run_main(monkeypatch, tmp_path, ["--days-back", "3"], [1, 0, 0])
+
+        assert code == 1
+        assert len(seen) == 3
+
+
+class TestListToolsAuthExitCode:
+    @pytest.mark.parametrize("wrap", [False, True])
+    def test_list_tools_exits_77_on_auth_expiry(self, monkeypatch, wrap):
+        # 実際の MCP SDK では、セッション内の認証エラーは ExceptionGroup に包まれて出てくる
+        import sys as _sys
+
+        error = mori_fetch.AuthRequiredError("expired")
+
+        async def failing():
+            raise BaseExceptionGroup("tg", [error]) if wrap else error
+
+        monkeypatch.setattr(mori_fetch, "do_list_tools", failing)
+        monkeypatch.setattr(_sys, "argv", ["mori_fetch.py", "--list-tools"])
+
+        with pytest.raises(SystemExit) as exc_info:
+            mori_fetch.main()
+
+        assert exc_info.value.code == 77
+
+
+class TestRefreshOrExit:
+    def test_auth_required_at_startup_exits_77(self, monkeypatch):
+        async def expired():
+            raise mori_fetch.AuthRequiredError("expired")
+
+        monkeypatch.setattr(mori_fetch, "ensure_fresh_token", expired)
+
+        with pytest.raises(SystemExit) as exc_info:
+            mori_fetch._refresh_or_exit()
+
+        assert exc_info.value.code == 77
+
+    def test_transient_failure_at_startup_exits_1(self, monkeypatch):
+        async def down():
+            raise RuntimeError("down")
+
+        monkeypatch.setattr(mori_fetch, "ensure_fresh_token", down)
+        monkeypatch.setattr(mori_fetch, "TRANSIENT_RETRY_WAIT_SEC", 0)
+
+        with pytest.raises(SystemExit) as exc_info:
+            mori_fetch._refresh_or_exit()
+
+        assert exc_info.value.code == 1

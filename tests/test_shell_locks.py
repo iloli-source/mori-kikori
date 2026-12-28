@@ -290,3 +290,34 @@ def test_daily_reports_broken_python_when_interpreter_cannot_start(repo):
     assert "Python を起動できません" in (repo / "logs" / "mori-cron.log").read_text()
     # 手動実行でも無言で終わらない
     assert "Python を起動できません" in r.stderr
+
+
+# ---------- 認証失効は終了コード 77 で伝わる（ログの文言に頼らない） ----------
+
+AUTH_EXIT = 77
+
+
+def test_catchup_notifies_auth_expiry_by_exit_code(repo):
+    r = _run(repo, "run_mori_catchup.sh", MORI_DAILY_SCRIPT=str(_fake_daily(repo, AUTH_EXIT)))
+    assert r.returncode == AUTH_EXIT
+    log = (repo / "logs" / "mori-catchup.log").read_text()
+    # 1回目から通知する（ユーザーが --login するまで直らない）
+    assert log.count("notify:") == 1
+    assert "--login" in log
+    assert (repo / "logs" / ".consecutive-failures").read_text().strip() == "1"
+    assert not (repo / "logs" / ".last-success-date").exists()
+
+
+def test_catchup_does_not_infer_auth_expiry_from_log_text(repo):
+    # 本体ログに「認証が失効」と書かれていても、終了コードが 1 なら認証の通知にしない
+    daily = repo / "fake_daily_text.sh"
+    daily.write_text('#!/bin/bash\nmkdir -p "$(dirname "$0")/logs"\necho "認証が失効しています" >> "$(dirname "$0")/logs/mori-cron.log"\nexit 1\n')
+    daily.chmod(0o755)
+    r = _run(repo, "run_mori_catchup.sh", MORI_DAILY_SCRIPT=str(daily))
+    assert r.returncode == 1
+    assert "notify:" not in (repo / "logs" / "mori-catchup.log").read_text()
+
+
+def test_daily_passes_auth_exit_code_through(repo):
+    r = _run(repo, "run_mori_daily.sh", FAKE_EXIT=str(AUTH_EXIT))
+    assert r.returncode == AUTH_EXIT
