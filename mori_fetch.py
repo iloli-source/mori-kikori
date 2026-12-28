@@ -40,6 +40,7 @@ import urllib.parse
 import webbrowser
 from contextlib import AsyncExitStack
 from datetime import date, datetime, timedelta, timezone
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 import httpx2
@@ -70,6 +71,9 @@ DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 LOGS_DIR = os.path.join(os.path.dirname(__file__), "logs")
 # 直近何日を取得済みでも再取得するかの既定（run_mori_daily.sh の REFETCH_DAYS と同じ値・同じ環境変数）
 DEFAULT_REFETCH_DAYS = 8
+# 範囲指定なしのバックフィルが見る日数と、長く止まっていた後に自動で遡る上限
+DEFAULT_DAYS_BACK = 30
+MAX_CATCHUP_DAYS = 180
 FILE_PREFIX = "mori_transcript_"
 
 LOGIN_HINT = "認証が失効しています。リポジトリ直下で `.venv/bin/python mori_fetch.py --login` を実行してください。"
@@ -737,6 +741,46 @@ async def _download_confirming_auth(target_day: date, data_dir: str, tally: RunT
     return rc
 
 
+def newest_saved_day(data_dir: str, before: date) -> date | None:
+    """data/ にあるファイルのうち、before より前で最も新しい日付（無ければ None）。"""
+    newest: date | None = None
+    try:
+        names = os.listdir(data_dir)
+    except OSError:
+        return None
+    for name in names:
+        if not (name.startswith(FILE_PREFIX) and name.endswith(".txt")):
+            continue
+        try:
+            day = date.fromisoformat(name[len(FILE_PREFIX) : -len(".txt")])
+        except ValueError:
+            continue  # 日付として読めない名前は対象外
+        if day < before and (newest is None or day > newest):
+            newest = day
+    return newest
+
+
+class WidenedStart(NamedTuple):
+    start: date
+    newest: date
+
+
+def _start_after_long_outage(data_dir: str, today: date, refetch_days: int) -> WidenedStart | None:
+    """長く止まっていた後の、範囲指定なしバックフィルの開始日（広げる必要が無ければ None）。
+
+    既定の範囲（直近 DEFAULT_DAYS_BACK 日）より前で取得が止まっていた場合、そのままでは
+    止まっていた期間の前半が永久に取られない。最後に取得できた日から、確定前に取った分を
+    取り直す日数ぶん遡った所を開始日にする。遡るのは MAX_CATCHUP_DAYS 日まで。
+    data/ が空の時は広げない（初回に大量取得しない）。
+    """
+    newest = newest_saved_day(data_dir, today)
+    default_start = today - timedelta(days=DEFAULT_DAYS_BACK)
+    if newest is None or newest >= default_start:
+        return None
+    start = max(newest - timedelta(days=refetch_days), today - timedelta(days=MAX_CATCHUP_DAYS))
+    return WidenedStart(start=start, newest=newest)
+
+
 def find_missing_dates(data_dir: str, start_date: date, end_date: date) -> list[date]:
     """指定範囲内で、まだダウンロードされていない日付を返す。"""
     missing = []
@@ -1006,13 +1050,21 @@ def _run(args: argparse.Namespace) -> None:
         sys.exit(asyncio.run(download_with_retry(target, DATA_DIR)))
 
     # デフォルト: 未取得日の自動バックフィル（当日は対象外 — 記録が確定していないため）
-    days_back = args.days_back if args.days_back is not None else 30
+    days_back = args.days_back if args.days_back is not None else DEFAULT_DAYS_BACK
     try:
         start = date.fromisoformat(args.start_date) if args.start_date is not None else today - timedelta(days=days_back)
         end = date.fromisoformat(args.end_date) if args.end_date is not None else today - timedelta(days=1)
     except ValueError:
         print("エラー: 日付は YYYY-MM-DD 形式で指定してください。", file=sys.stderr)
         sys.exit(1)
+    if args.start_date is None and args.days_back is None:
+        widened = _start_after_long_outage(DATA_DIR, today, args.refetch_recent or DEFAULT_REFETCH_DAYS)
+        if widened is not None:
+            print(
+                f"最後に取得できた日（{widened.newest}）から {DEFAULT_DAYS_BACK} 日を超えて空いているため、"
+                f"{widened.start} まで遡って回収します。"
+            )
+            start = widened.start
     if end >= today:
         print(
             f"エラー: --end-date に当日以降 ({end}) は指定できません。"

@@ -138,3 +138,95 @@ class TestVerifiedFetchUpdatesFetchTime:
 
         assert open(path, encoding="utf-8").read() == big
         assert os.path.getmtime(path) == pytest.approx(time.time(), abs=60)
+
+
+class TestLongOutageWidensDefaultRange:
+    """30日を超えて止まっていた後、範囲指定なしの実行で取りこぼしを回収する。"""
+
+    @pytest.fixture
+    def run(self, tmp_path, monkeypatch, capsys):
+        fetched: list[date] = []
+
+        async def fake_download(target_day, data_dir, **kwargs):
+            fetched.append(target_day)
+            return 0
+
+        monkeypatch.setattr(mori_fetch, "DATA_DIR", str(tmp_path))
+        monkeypatch.setattr(mori_fetch, "_today_jst", lambda: TODAY)
+        monkeypatch.setattr(mori_fetch, "_refresh_or_exit", lambda: None)
+        monkeypatch.setattr(mori_fetch, "download_with_retry", fake_download)
+        monkeypatch.setattr(mori_fetch, "BACKFILL_DAY_INTERVAL_SEC", 0)
+
+        def go(argv):
+            monkeypatch.setattr(sys, "argv", ["mori_fetch.py", *argv])
+            try:
+                mori_fetch.main()
+            except SystemExit as e:
+                assert e.code in (0, None)
+            return fetched
+
+        return go
+
+    def test_gap_older_than_30_days_is_recovered(self, tmp_path, run):
+        newest = TODAY - timedelta(days=50)
+        _write(tmp_path, newest, fetched_on=newest + timedelta(days=1), content="止まる直前")
+
+        fetched = run(["--refetch-recent", "8"])
+
+        # 最新ファイルの日から再取得の日数ぶん遡った所から、きのうまで
+        assert fetched[0] == newest - timedelta(days=8)
+        assert fetched[-1] == TODAY - timedelta(days=1)
+        assert len(fetched) == 58
+
+    def test_widening_is_announced(self, tmp_path, run, capsys):
+        newest = TODAY - timedelta(days=50)
+        _write(tmp_path, newest, fetched_on=newest + timedelta(days=1), content="止まる直前")
+
+        run([])
+
+        assert f"{newest}" in capsys.readouterr().out
+
+    def test_widening_is_capped_at_180_days(self, tmp_path, run):
+        _write(tmp_path, TODAY - timedelta(days=400), fetched_on=TODAY - timedelta(days=399), content="大昔")
+
+        fetched = run([])
+
+        assert fetched[0] == TODAY - timedelta(days=180)
+
+    def test_empty_data_dir_keeps_the_30_day_default(self, tmp_path, run):
+        fetched = run([])
+
+        assert fetched[0] == TODAY - timedelta(days=30)
+        assert len(fetched) == 30
+
+    def test_recent_data_keeps_the_30_day_default(self, tmp_path, run):
+        _write(tmp_path, TODAY - timedelta(days=10), fetched_on=TODAY, content="最近")
+
+        fetched = run([])
+
+        assert fetched[0] == TODAY - timedelta(days=30)
+
+    @pytest.mark.parametrize("argv", [["--days-back", "30"], ["--start-date", (TODAY - timedelta(days=30)).isoformat()]])
+    def test_explicit_range_is_not_widened(self, tmp_path, run, argv):
+        _write(tmp_path, TODAY - timedelta(days=50), fetched_on=TODAY - timedelta(days=49), content="止まる直前")
+
+        fetched = run(argv)
+
+        assert fetched[0] == TODAY - timedelta(days=30)
+
+    def test_files_with_unrelated_names_are_ignored(self, tmp_path, run):
+        (tmp_path / "mori_transcript_not-a-date.txt").write_text("x")
+        (tmp_path / "notes.txt").write_text("x")
+
+        fetched = run([])
+
+        assert fetched[0] == TODAY - timedelta(days=30)
+
+    def test_future_dated_file_does_not_hide_the_outage(self, tmp_path, run):
+        # 当日以降の日付のファイル（手で置いた等）を「最新」と見なすと、止まっていたことを見落とす
+        _write(tmp_path, TODAY - timedelta(days=50), fetched_on=TODAY - timedelta(days=49), content="止まる直前")
+        _write(tmp_path, TODAY + timedelta(days=3), fetched_on=TODAY, content="未来")
+
+        fetched = run([])
+
+        assert fetched[0] == TODAY - timedelta(days=58)
