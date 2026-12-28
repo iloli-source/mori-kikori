@@ -26,3 +26,5 @@ def isolated_run_lock(tmp_path, monkeypatch):
 def isolated_token_store(tmp_path, monkeypatch):
     path = str(tmp_path / "isolated-tokens.json")
     monkeypatch.setattr(mori_fetch, "FileTokenStorage", lambda p=None: auth_store.FileTokenStorage(p or path))
+    # 「最後に更新した時刻」をテスト間で持ち越さない（実行順で結果が変わらないように）
+    monkeypatch.setattr(mori_fetch, "_last_refresh_at", None)

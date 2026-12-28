@@ -325,6 +325,51 @@ class TestAuthExitCode:
 
         assert rc == 1
 
+    def test_auth_error_during_a_backoff_retry_is_also_confirmed(self, tmp_path, stubbed, monkeypatch):
+        # 1回目は通信断、待って再試行したらアクセストークンが切れていた、という順でも取り直す
+        from mori_fetch import download_with_retry
+
+        calls = {"n": 0}
+
+        class DownThenExpired(StubClient):
+            async def call_tool_json(self, name, args):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RuntimeError("down")
+                if calls["n"] == 2:
+                    raise mori_fetch.AuthRequiredError("expired")
+                return await StubClient.call_tool_json(self, name, args)
+
+        stubbed(DownThenExpired(list_response={"sessions": [SESSION]}, fetch_response=TRANSCRIPT))
+        asked = self._token_endpoint(monkeypatch, None)
+
+        rc = asyncio.run(download_with_retry(DAY, str(tmp_path), retries=1, wait_sec=0))
+
+        assert rc == 0
+        assert asked == [1]
+
+    def test_refetch_that_stalled_for_long_is_transient_not_auth_expiry(self, tmp_path, stubbed, monkeypatch):
+        # 反例: 取り直しの最中に再びスリープし、更新したトークンがその間に切れた。失効と決めつけない
+        from mori_fetch import download_with_retry
+
+        clock = {"wall": 1_000_000.0}
+        monkeypatch.setattr(mori_fetch.time, "time", lambda: clock["wall"])
+        calls = {"n": 0}
+
+        class ExpiredAndSlow(StubClient):
+            async def call_tool_json(self, name, args):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    clock["wall"] += 66 * 60  # 取り直しの途中で実時間だけが進む
+                raise mori_fetch.AuthRequiredError("expired")
+
+        stubbed(ExpiredAndSlow())
+        self._token_endpoint(monkeypatch, None)
+
+        rc = asyncio.run(download_with_retry(DAY, str(tmp_path), retries=0, wait_sec=0))
+
+        assert rc == 1
+
     def test_still_rejected_after_a_successful_refresh_is_auth_expiry(self, tmp_path, stubbed, monkeypatch):
         from mori_fetch import download_with_retry
 

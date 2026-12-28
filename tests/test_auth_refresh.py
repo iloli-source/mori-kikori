@@ -160,6 +160,18 @@ class TestRefreshIfStale:
 
         assert calls == [1]
 
+    def test_refreshes_when_the_clock_went_backwards(self, tmp_path, monkeypatch):
+        # 時計が巻き戻ると経過時間が負になる。「まだ新しい」と決めつけず、安全側に倒して更新する
+        clock = {"wall": 1_000_000.0}
+        monkeypatch.setattr(mori_fetch.time, "time", lambda: clock["wall"])
+        self._refresh_ok(tmp_path)
+        calls = self._count_refreshes(monkeypatch)
+
+        clock["wall"] -= 3600
+        asyncio.run(mori_fetch.refresh_if_stale())
+
+        assert calls == [1]
+
     def test_does_not_refresh_while_token_is_still_fresh(self, tmp_path, monkeypatch):
         clock = {"wall": 1_000_000.0}
         monkeypatch.setattr(mori_fetch.time, "time", lambda: clock["wall"])

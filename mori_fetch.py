@@ -646,6 +646,7 @@ async def _download_confirming_auth(target_day: date, data_dir: str) -> int:
 
     - 更新が拒否された → 本当の失効。AUTH_EXIT
     - 更新できた → 取り直す（1回だけ）。それでも認証エラーなら AUTH_EXIT
+      （取り直しの最中に長く止まっていた時は、一時障害として 1）
     - 確かめられなかった（通信断など）→ 一時障害として 1
     """
     rc = await download_single_date(target_day, data_dir)
@@ -659,7 +660,13 @@ async def _download_confirming_auth(target_day: date, data_dir: str) -> int:
         print(f"  → {target_day}: 認証状態を確かめられませんでした ({type(e).__name__}: {e})", file=sys.stderr)
         return 1
     print(f"  → {target_day}: トークンを更新できたので取り直します。")
-    return await download_single_date(target_day, data_dir)
+    started = time.time()
+    rc = await download_single_date(target_day, data_dir)
+    if rc == AUTH_EXIT and time.time() - started > REFRESH_MARGIN_SEC:
+        # 取り直しの最中に長く止まっていた（再びスリープした等）。更新したトークンがその間に
+        # 切れただけかもしれないので失効と決めつけず、次の再試行で確かめ直す
+        return 1
+    return rc
 
 
 def find_missing_dates(data_dir: str, start_date: date, end_date: date) -> list[date]:
